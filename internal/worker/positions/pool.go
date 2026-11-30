@@ -145,71 +145,114 @@ func (p *Pool) supervise(ctx context.Context, exited <-chan struct{}) {
 
 func (p *Pool) work(ctx context.Context) {
 	for {
-		trip, ok := p.queue.take()
+		trip, ok := p.queue.take(ctx)
 		if !ok {
 			return
 		}
-		if ctx.Err() != nil {
-			p.queue.complete(trip.ID)
-			return
-		}
-		p.request(ctx, trip)
+		p.request(trip)
 	}
 }
 
-func (p *Pool) request(ctx context.Context, trip task) {
+type pushAttempt struct {
+	id         uuid.UUID
+	started    time.Time
+	err        error
+	rechecking bool
+}
+
+func (p *Pool) request(trip task) {
+	ctx := trip.ctx
+	var span trace.Span
+	var attempt pushAttempt
+	defer func() {
+		if recover() != nil {
+			attempt.err = logging.ErrPanic
+		}
+		duration := time.Duration(0)
+		if !attempt.started.IsZero() {
+			duration = time.Since(attempt.started)
+		}
+		canceled := p.queue.complete(trip.ID)
+		if span != nil {
+			defer span.End()
+		}
+		p.recordAttempt(ctx, span, trip.ID, attempt, duration, canceled)
+	}()
+
 	options := []trace.SpanStartOption{trace.WithNewRoot()}
 	if trip.check.IsValid() {
 		options = append(options, trace.WithLinks(trace.Link{SpanContext: trip.check}))
 	}
-	ctx, span := p.tracer.Start(ctx, "positions.request", options...)
-	defer span.End()
+	ctx, span = p.tracer.Start(ctx, "positions.request", options...)
 	requestCtx, cancel := context.WithTimeout(ctx, p.timeout)
 	defer cancel()
-	if !p.shouldSend(requestCtx, span, trip.StaleTrip) {
-		p.queue.complete(trip.ID)
+	if attempt.err = requestCtx.Err(); attempt.err != nil {
+		return
+	}
+	var current bool
+	attempt.rechecking = true
+	current, attempt.err = p.checker.StillStale(requestCtx, trip.StaleTrip)
+	if attempt.err != nil {
+		return
+	}
+	attempt.rechecking = false
+	if !current {
 		return
 	}
 	input := model.PositionRequest{RequestID: uuid.New(), TripID: trip.ID, DriverID: trip.DriverID}
-	started := time.Now()
-	err := p.gateway.RequestPosition(requestCtx, input)
-	duration := time.Since(started)
-	p.queue.complete(trip.ID)
-	result := "success"
-	if err != nil {
-		result = "error"
-		span.SetStatus(codes.Error, "position push failed")
-		span.RecordError(logging.SafeError{Cause: err})
-		span.SetAttributes(attribute.String("error.type", logging.ErrorType(err)))
-		var status interface{ HTTPStatus() int }
-		if errors.As(err, &status) {
-			span.SetAttributes(attribute.Int("http.response.status_code", status.HTTPStatus()))
-		}
+	if attempt.err = requestCtx.Err(); attempt.err != nil {
+		return
 	}
-	p.observer.Requested(ctx, result, duration)
-	if err != nil && ctx.Err() == nil {
-		attrs := append(logging.ErrorAttrs(err), slog.String("trip_id", trip.ID.String()), slog.String("request_id", input.RequestID.String()))
-		var status interface{ HTTPStatus() int }
-		if errors.As(err, &status) {
-			attrs = append(attrs, slog.Int("http.status_code", status.HTTPStatus()))
+	attempt.id = input.RequestID
+	attempt.started = time.Now()
+	attempt.err = p.gateway.RequestPosition(requestCtx, input)
+}
+
+func (p *Pool) recordAttempt(ctx context.Context, span trace.Span, tripID uuid.UUID, attempt pushAttempt, duration time.Duration, canceled bool) {
+	if attempt.err != nil && (!canceled || errors.Is(attempt.err, logging.ErrPanic)) {
+		p.reportFailure(ctx, span, tripID, attempt)
+	}
+	switch {
+	case canceled:
+		if !attempt.started.IsZero() {
+			p.observer.CanceledDuration(ctx, duration)
 		}
-		p.logger.LogAttrs(ctx, slog.LevelWarn, "position request failed", attrs...)
+	case attempt.started.IsZero() && attempt.err != nil:
+		p.observer.PreflightFailed(ctx, attempt.rechecking)
+	case attempt.started.IsZero():
+		p.observer.Canceled(ctx)
+	case attempt.err != nil:
+		p.observer.Requested(ctx, "error", duration)
+	default:
+		p.observer.Requested(ctx, "success", duration)
 	}
 }
 
-func (p *Pool) shouldSend(ctx context.Context, span trace.Span, trip model.StaleTrip) bool {
-	current, err := p.checker.StillStale(ctx, trip)
-	if err != nil {
-		span.SetStatus(codes.Error, "stale trip recheck failed")
-		span.RecordError(logging.SafeError{Cause: err})
-		if !errors.Is(err, context.Canceled) {
-			attrs := append(logging.ErrorAttrs(err), slog.String("trip_id", trip.ID.String()))
-			p.logger.LogAttrs(ctx, slog.LevelWarn, "stale trip recheck failed", attrs...)
+func (p *Pool) reportFailure(ctx context.Context, span trace.Span, tripID uuid.UUID, attempt pushAttempt) {
+	err := attempt.err
+	message := "position request stopped before push"
+	if attempt.rechecking {
+		message = "stale trip recheck failed"
+	}
+	attrs := append(logging.ErrorAttrs(err), slog.String("trip_id", tripID.String()))
+	if !attempt.started.IsZero() {
+		message = "position request failed"
+		attrs = append(attrs, slog.String("request_id", attempt.id.String()))
+	}
+	if span != nil {
+		span.SetStatus(codes.Error, message)
+		span.RecordError(logging.SafeError{Cause: err}, trace.WithStackTrace(errors.Is(err, logging.ErrPanic)))
+		span.SetAttributes(attribute.String("error.type", logging.ErrorType(err)))
+	}
+	var status interface{ HTTPStatus() int }
+	if errors.As(err, &status) {
+		code := status.HTTPStatus()
+		attrs = append(attrs, slog.Int("http.status_code", code))
+		if span != nil {
+			span.SetAttributes(attribute.Int("http.response.status_code", code))
 		}
-		return false
 	}
-	if !current {
-		p.observer.Canceled(ctx)
+	if !errors.Is(err, context.Canceled) {
+		p.logger.LogAttrs(ctx, slog.LevelWarn, message, attrs...)
 	}
-	return current && ctx.Err() == nil
 }

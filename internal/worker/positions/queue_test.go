@@ -1,6 +1,9 @@
 package positions
 
 import (
+	"context"
+	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -37,13 +40,13 @@ func TestQueuePriority(t *testing.T) {
 			}
 			q.close()
 			for _, id := range []byte{1, 2, 3} {
-				trip, ok := q.take()
+				trip, ok := q.take(t.Context())
 				if !ok || trip.ID != testTrip(id, at).ID || len(q.inFlight) != 1 {
 					t.Fatalf("take: %+v, %t", trip, ok)
 				}
 				q.complete(trip.ID)
 			}
-			if _, ok := q.take(); ok || len(q.waiting) != 0 || len(q.inFlight) != 0 {
+			if _, ok := q.take(t.Context()); ok || len(q.waiting) != 0 || len(q.inFlight) != 0 {
 				t.Fatal("drained queue still has work")
 			}
 		})
@@ -63,12 +66,12 @@ func TestQueueEvictionAndDuplicate(t *testing.T) {
 	if result := queuePut(q, changed); result.Status != Duplicate || result.Evicted != nil || q.waiting[old.ID].trip != old {
 		t.Fatalf("duplicate changed queue: %+v", result)
 	}
-	if result := queuePut(q, testTrip(4, at.Add(3*time.Second))); result.Status != Dropped || result.Evicted != nil || len(q.pending) != 3 {
+	if result := queuePut(q, testTrip(4, at.Add(3*time.Second))); result.Status != Dropped || result.Evicted != nil || q.oldest.Len() != 3 {
 		t.Fatalf("fresh task was not dropped: %+v", result)
 	}
 	older := testTrip(5, at.Add(-time.Second))
 	result := queuePut(q, older)
-	if result.Status != Queued || result.Evicted == nil || *result.Evicted != newest || len(q.pending) != 3 {
+	if result.Status != Queued || result.Evicted == nil || *result.Evicted != newest || q.oldest.Len() != 3 {
 		t.Fatalf("wrong eviction: %+v", result)
 	}
 	if q.cancel(newest.ID) {
@@ -76,7 +79,7 @@ func TestQueueEvictionAndDuplicate(t *testing.T) {
 	}
 	q.close()
 	for _, want := range []model.StaleTrip{older, old, middle} {
-		got, ok := q.take()
+		got, ok := q.take(t.Context())
 		if !ok || got.StaleTrip != want {
 			t.Fatalf("take after eviction: %+v, want %+v", got, want)
 		}
@@ -99,7 +102,7 @@ func TestQueueEvictionBreaksTimeTiesByID(t *testing.T) {
 	}
 	q.close()
 	for _, id := range []byte{1, 2} {
-		got, ok := q.take()
+		got, ok := q.take(t.Context())
 		if !ok || got.ID != testTrip(id, at).ID {
 			t.Fatalf("tie order: %+v", got)
 		}
@@ -120,23 +123,28 @@ func TestQueueCancelAndInFlight(t *testing.T) {
 	if result := queuePut(q, testTrip(5, at)); result.Status != Queued || result.Evicted != nil {
 		t.Fatalf("Cancel did not free capacity: %+v", result)
 	}
-	active, ok := q.take()
-	if !ok || active.ID != testTrip(1, at).ID || len(q.inFlight) != 1 || len(q.pending) != 2 {
+	active, ok := q.take(t.Context())
+	if !ok || active.ID != testTrip(1, at).ID || len(q.inFlight) != 1 || q.oldest.Len() != 2 {
 		t.Fatalf("waiting/in-flight transition: %+v", active)
 	}
-	if q.cancel(active.ID) || queuePut(q, active.StaleTrip).Status != Duplicate {
+	if !q.cancel(active.ID) || q.cancel(active.ID) || !errors.Is(context.Cause(active.ctx), errPositionSaved) {
+		t.Fatal("cancel did not signal the active request exactly once")
+	}
+	if queuePut(q, active.StaleTrip).Status != Duplicate {
 		t.Fatal("in-flight task lost deduplication")
 	}
 	if result := queuePut(q, testTrip(6, at)); result.Status != Queued || result.Evicted != nil {
 		t.Fatalf("in-flight task consumed waiting capacity: %+v", result)
 	}
-	q.complete(active.ID)
+	if !q.complete(active.ID) {
+		t.Fatal("completion lost the cancellation outcome")
+	}
 	q.cancel(testTrip(6, at).ID)
 	if result := queuePut(q, active.StaleTrip); result.Status != Queued || result.Evicted != nil {
 		t.Fatalf("completed task was not released: %+v", result)
 	}
 	q.stop()
-	if _, ok := q.take(); ok || len(q.waiting) != 0 || len(q.pending) != 0 {
+	if _, ok := q.take(t.Context()); ok || len(q.waiting) != 0 || q.oldest.Len() != 0 {
 		t.Fatal("forced stop kept waiting tasks")
 	}
 	if result := queuePut(q, active.StaleTrip); result.Status != Closed {
@@ -149,14 +157,33 @@ func TestQueueStopKeepsInFlightUntilCompletion(t *testing.T) {
 	q := newQueue(1)
 	trip := testTrip(1, time.Now())
 	queuePut(q, trip)
-	q.take()
+	q.take(t.Context())
 	queuePut(q, testTrip(2, trip.ReferenceAt))
 	q.stop()
-	if len(q.pending) != 0 || len(q.waiting) != 0 || len(q.inFlight) != 1 || q.cancel(trip.ID) {
+	if q.oldest.Len() != 0 || len(q.waiting) != 0 || len(q.inFlight) != 1 || q.cancel(trip.ID) {
 		t.Fatal("forced stop did not preserve in-flight ownership")
 	}
 	q.complete(trip.ID)
 	if len(q.inFlight) != 0 {
 		t.Fatal("in-flight task was not released")
+	}
+}
+
+func BenchmarkFullQueueDrop(b *testing.B) {
+	for _, capacity := range []int{100, 10000} {
+		b.Run(strconv.Itoa(capacity), func(b *testing.B) {
+			q := newQueue(capacity)
+			now := time.Now()
+			for i := range capacity {
+				queuePut(q, model.StaleTrip{ID: uuid.New(), ReferenceAt: now.Add(time.Duration(i) * time.Second)})
+			}
+			candidate := model.StaleTrip{ID: uuid.New(), ReferenceAt: now.Add(time.Duration(capacity) * time.Second)}
+			b.ReportAllocs()
+			for b.Loop() {
+				if queuePut(q, candidate).Status != Dropped {
+					b.Fatal("expected full queue to reject newest trip")
+				}
+			}
+		})
 	}
 }

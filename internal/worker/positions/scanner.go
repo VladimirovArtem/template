@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"time"
 
-	"github.com/google/uuid"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
 
@@ -21,6 +20,7 @@ type ScanConfig struct {
 
 type scanner struct {
 	repo     staleRepository
+	snapshot func(context.Context, func(context.Context) error) error
 	pool     *Pool
 	config   ScanConfig
 	now      func() time.Time
@@ -53,38 +53,39 @@ func (s *scanner) scan(ctx context.Context) {
 	rows := 0
 	defer func() { s.observer.RowsRead(ctx, rows) }()
 	checkedAt := s.now().UTC()
-	seen := make(map[uuid.UUID]struct{})
+	err := s.snapshot(ctx, func(ctx context.Context) error {
+		var err error
+		rows, err = s.readBatches(ctx, checkedAt)
+		return err
+	})
+	if err != nil && ctx.Err() == nil {
+		span.SetStatus(codes.Error, "stale trip scan failed")
+		span.RecordError(logging.SafeError{Cause: err})
+		s.logger.LogAttrs(ctx, slog.LevelError, "stale trip scan failed", logging.ErrorAttrs(err)...)
+	}
+}
+
+func (s *scanner) readBatches(ctx context.Context, checkedAt time.Time) (int, error) {
+	rows := 0
 	var cursor *model.StaleTripCursor
 	for ctx.Err() == nil {
 		batch, err := s.repo.ListStaleTrips(ctx, checkedAt, s.config.StaleAfter, s.config.BatchSize, cursor)
 		if err != nil {
-			if ctx.Err() == nil {
-				span.SetStatus(codes.Error, "stale trip query failed")
-				span.RecordError(logging.SafeError{Cause: err})
-				s.logger.LogAttrs(ctx, slog.LevelError, "stale trip query failed", logging.ErrorAttrs(err)...)
-			}
-			return
+			return rows, err
 		}
 		rows += len(batch)
 		for _, trip := range batch {
-			if ctx.Err() != nil {
-				return
-			}
-			if _, ok := seen[trip.ID]; ok {
-				s.observer.Checked(ctx, string(Duplicate))
-				continue
-			}
-			seen[trip.ID] = struct{}{}
-			if !s.put(ctx, trip) {
-				return
+			if ctx.Err() != nil || !s.put(ctx, trip) {
+				return rows, ctx.Err()
 			}
 		}
 		if len(batch) < s.config.BatchSize {
-			return
+			return rows, nil
 		}
 		last := batch[len(batch)-1]
 		cursor = &model.StaleTripCursor{ReferenceAt: last.ReferenceAt, ID: last.ID}
 	}
+	return rows, ctx.Err()
 }
 
 func (s *scanner) put(ctx context.Context, trip model.StaleTrip) bool {

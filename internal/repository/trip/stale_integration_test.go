@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -110,6 +111,85 @@ func TestStaleTripsBatches(t *testing.T) {
 				t.Fatalf("end: %+v, error=%v, unique trips=%d", end, err, len(seen))
 			}
 		})
+	}
+}
+
+func TestStaleScanSnapshotDoesNotRereadMovedTrip(t *testing.T) {
+	ctx := testContext(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	inserted := insertStaleFixtures(t, ctx, []staleFixture{
+		{status: trip.StatusActive, startedAt: now.Add(-4 * time.Hour)},
+		{status: trip.StatusActive, startedAt: now.Add(-3 * time.Hour)},
+	})
+	repo := repository.New(testPool, queryTimeout)
+	tx := transaction.New(testPool, queryTimeout, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	movedAt := now.Add(-2 * time.Hour)
+	err := tx.ReadSnapshot(ctx, func(scanCtx context.Context) error {
+		var cursor *model.StaleTripCursor
+		for i, candidate := range inserted {
+			page, err := repo.ListStaleTrips(scanCtx, now, time.Hour, 1, cursor)
+			if err != nil {
+				return err
+			}
+			assertStaleTrips(t, page, []model.StaleTrip{candidate})
+			cursor = &model.StaleTripCursor{ID: page[0].ID, ReferenceAt: page[0].ReferenceAt}
+			if i == 0 {
+				// This write commits on a separate connection between two pages.
+				if err := repo.UpdateLastPositionAt(ctx, candidate.ID, movedAt); err != nil {
+					return err
+				}
+			}
+		}
+		end, err := repo.ListStaleTrips(scanCtx, now, time.Hour, 1, cursor)
+		if len(end) != 0 {
+			t.Fatalf("trip appeared twice in one scan: %+v", end)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = tx.ReadSnapshot(ctx, func(scanCtx context.Context) error {
+		page, err := repo.ListStaleTrips(scanCtx, now, time.Hour, 2, nil)
+		if err != nil {
+			return err
+		}
+		inserted[0].ReferenceAt = movedAt
+		assertStaleTrips(t, page, []model.StaleTrip{inserted[1], inserted[0]})
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReadSnapshotReleasesCanceledTransaction(t *testing.T) {
+	ctx := testContext(t)
+	scanCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	manager := transaction.New(testPool, queryTimeout, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	var tx pgx.Tx
+	err := manager.ReadSnapshot(scanCtx, func(txCtx context.Context) error {
+		var ok bool
+		tx, ok = transaction.FromContext(txCtx)
+		if !ok {
+			return errors.New("snapshot transaction missing")
+		}
+		var readOnly bool
+		if err := tx.QueryRow(txCtx, "SELECT current_setting('transaction_read_only')::boolean").Scan(&readOnly); err != nil {
+			return err
+		}
+		if !readOnly {
+			return errors.New("writable scan transaction")
+		}
+		cancel()
+		return txCtx.Err()
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled scan: %v", err)
+	}
+	if _, err := tx.Exec(ctx, "SELECT 1"); !errors.Is(err, pgx.ErrTxClosed) {
+		t.Fatalf("scan left transaction open: %v", err)
 	}
 }
 
@@ -268,12 +348,9 @@ func staleTripLess(a, b model.StaleTrip) bool {
 
 func assertStaleTrips(t *testing.T, got, want []model.StaleTrip) {
 	t.Helper()
-	if len(got) != len(want) {
-		t.Fatalf("stale trips count=%d, want %d: %+v", len(got), len(want), got)
-	}
-	for i, found := range got {
-		if found.ID != want[i].ID || found.DriverID != want[i].DriverID || !found.ReferenceAt.Equal(want[i].ReferenceAt) {
-			t.Fatalf("trip %d: %+v, want %+v", i, found, want[i])
-		}
+	if !slices.EqualFunc(got, want, func(a, b model.StaleTrip) bool {
+		return a.ID == b.ID && a.DriverID == b.DriverID && a.ReferenceAt.Equal(b.ReferenceAt)
+	}) {
+		t.Fatalf("stale trips: %+v, want %+v", got, want)
 	}
 }

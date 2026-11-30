@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"slices"
 	"testing"
 	"time"
 
@@ -108,6 +109,38 @@ func TestSavedPositionCancelsRealQueueOnlyAfterCommit(t *testing.T) {
 				t.Fatal("queued cancellation fabricated HTTP duration")
 			}
 		})
+	}
+}
+
+func TestPushLatencyBucketsAndRecheckFailure(t *testing.T) {
+	t.Parallel()
+	_, meters, reader, _ := memoryTelemetry(t)
+	events, err := telemetry.NewPositions(meters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	events.Requested(ctx, "success", 20*time.Millisecond)
+	events.Requested(ctx, "success", 900*time.Millisecond)
+	events.PreflightFailed(ctx, true)
+	events.PreflightFailed(ctx, false)
+	var data metricdata.ResourceMetrics
+	if err := reader.Collect(ctx, &data); err != nil {
+		t.Fatal(err)
+	}
+	rechecks := findMetric(t, data, "tripgo.position_requests.recheck_errors").Data.(metricdata.Sum[int64])
+	if len(rechecks.DataPoints) != 1 || rechecks.DataPoints[0].Value != 1 || positionCounter(data, "tripgo.position_requests", "error") != 2 {
+		t.Fatal("missing failed recheck")
+	}
+	hist := findMetric(t, data, "tripgo.position_requests.duration").Data.(metricdata.Histogram[float64])
+	if len(hist.DataPoints) != 1 || hist.DataPoints[0].Count != 2 {
+		t.Fatal("expected two HTTP calls")
+	}
+	point := hist.DataPoints[0]
+	fast, _ := slices.BinarySearch(point.Bounds, 0.020)
+	slow, _ := slices.BinarySearch(point.Bounds, 0.900)
+	if fast == slow || point.BucketCounts[fast] != 1 || point.BucketCounts[slow] != 1 {
+		t.Fatalf("20ms and 900ms buckets: bounds=%v counts=%v", point.Bounds, point.BucketCounts)
 	}
 }
 

@@ -2,6 +2,7 @@ package positions
 
 import (
 	"bytes"
+	"context"
 
 	"go.opentelemetry.io/otel/trace"
 
@@ -11,36 +12,52 @@ import (
 type entry struct {
 	trip  model.StaleTrip
 	check trace.SpanContext
-	index int
+	index [2]int
 }
 
 type task struct {
 	model.StaleTrip
+	ctx   context.Context
 	check trace.SpanContext
 }
 
-type tripHeap []*entry
+type heapOrder int
 
-func (h tripHeap) Len() int           { return len(h) }
-func (h tripHeap) Less(i, j int) bool { return earlier(h[i].trip, h[j].trip) }
+const (
+	oldestFirst heapOrder = iota
+	newestFirst
+)
+
+type tripHeap struct {
+	items []*entry
+	order heapOrder
+}
+
+func (h tripHeap) Len() int { return len(h.items) }
+func (h tripHeap) Less(i, j int) bool {
+	if h.order == newestFirst {
+		i, j = j, i
+	}
+	return earlier(h.items[i].trip, h.items[j].trip)
+}
+
 func (h tripHeap) Swap(i, j int) {
-	h[i], h[j] = h[j], h[i]
-	h[i].index, h[j].index = i, j
+	h.items[i], h.items[j] = h.items[j], h.items[i]
+	h.items[i].index[h.order], h.items[j].index[h.order] = i, j
 }
 
 func (h *tripHeap) Push(value any) {
 	item := value.(*entry)
-	item.index = len(*h)
-	*h = append(*h, item)
+	item.index[h.order] = h.Len()
+	h.items = append(h.items, item)
 }
 
 func (h *tripHeap) Pop() any {
-	old := *h
-	last := len(old) - 1
-	item := old[last]
-	old[last] = nil
-	*h = old[:last]
-	item.index = -1
+	last := h.Len() - 1
+	item := h.items[last]
+	h.items[last] = nil
+	h.items = h.items[:last]
+	item.index[h.order] = -1
 	return item
 }
 

@@ -163,7 +163,7 @@ func TestPositionsRuntimeWithPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	ticker := &runtimeTicker{ticks: make(chan time.Time, 1), stopped: make(chan struct{})}
-	worker, err := positions.NewWorker(repo, requests, positions.ScanConfig{Interval: time.Second, StaleAfter: time.Hour, BatchSize: 100}, func(time.Duration) positions.Ticker { return ticker }, func() time.Time { return at }, signals, traces.Tracer("integration"), logger)
+	worker, err := positions.NewWorker(repo, tx.ReadSnapshot, requests, positions.ScanConfig{Interval: time.Second, StaleAfter: time.Hour, BatchSize: 100}, func(time.Duration) positions.Ticker { return ticker }, func() time.Time { return at }, signals, traces.Tracer("integration"), logger)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -351,7 +351,7 @@ func assertRuntimeSignals(t *testing.T, ctx context.Context, reader *sdkmetric.M
 		if span.Name == "positions.request" && len(span.Links) == 1 && span.Links[0].SpanContext.SpanID().String() == checkID && !span.Parent.IsValid() {
 			linked++
 		}
-		if span.Parent.SpanID().String() == checkID {
+		if span.Parent.SpanID().String() == checkID && span.Name == selectOperation {
 			sqlChildren++
 		}
 	}

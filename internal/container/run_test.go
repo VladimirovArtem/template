@@ -67,7 +67,8 @@ func newRuntimeFixture(t *testing.T) *runtimeFixture {
 	ticker := NewMockscanTicker(ctrl)
 	ticker.EXPECT().Ticks().Return(f.ticks).Times(1)
 	ticker.EXPECT().Stop().Do(func() { close(f.scannerStopped) }).Times(1)
-	f.worker, err = positions.NewWorker(f.scanner, f.pool, positions.ScanConfig{Interval: time.Second, StaleAfter: time.Minute, BatchSize: 100},
+	snapshot := func(ctx context.Context, read func(context.Context) error) error { return read(ctx) }
+	f.worker, err = positions.NewWorker(f.scanner, snapshot, f.pool, positions.ScanConfig{Interval: time.Second, StaleAfter: time.Minute, BatchSize: 100},
 		func(time.Duration) positions.Ticker { return ticker }, time.Now, events, tracenoop.NewTracerProvider().Tracer("test"), logger)
 	if err != nil {
 		t.Fatal(err)

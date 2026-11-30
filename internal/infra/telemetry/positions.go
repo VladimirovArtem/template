@@ -10,11 +10,12 @@ import (
 )
 
 type Positions struct {
-	saved    metric.Int64Counter
-	checks   metric.Int64Counter
-	rows     metric.Int64Histogram
-	requests metric.Int64Counter
-	duration metric.Float64Histogram
+	saved         metric.Int64Counter
+	checks        metric.Int64Counter
+	rows          metric.Int64Histogram
+	requests      metric.Int64Counter
+	recheckErrors metric.Int64Counter
+	duration      metric.Float64Histogram
 }
 
 func NewPositions(provider metric.MeterProvider) (*Positions, error) {
@@ -35,11 +36,16 @@ func NewPositions(provider metric.MeterProvider) (*Positions, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create position request counter: %w", err)
 	}
-	duration, err := meter.Float64Histogram("tripgo.position_requests.duration", metric.WithUnit("s"))
+	recheckErrors, err := meter.Int64Counter("tripgo.position_requests.recheck_errors", metric.WithUnit("{error}"))
+	if err != nil {
+		return nil, fmt.Errorf("create position recheck error counter: %w", err)
+	}
+	duration, err := meter.Float64Histogram("tripgo.position_requests.duration", metric.WithUnit("s"),
+		metric.WithExplicitBucketBoundaries(0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 10))
 	if err != nil {
 		return nil, fmt.Errorf("create position request histogram: %w", err)
 	}
-	return &Positions{saved: saved, checks: checks, rows: rows, requests: requests, duration: duration}, nil
+	return &Positions{saved: saved, checks: checks, rows: rows, requests: requests, recheckErrors: recheckErrors, duration: duration}, nil
 }
 
 func (p *Positions) Saved(ctx context.Context) { p.saved.Add(ctx, 1) }
@@ -58,6 +64,17 @@ func (p *Positions) Requested(ctx context.Context, result string, duration time.
 
 func (p *Positions) Canceled(ctx context.Context) {
 	p.requests.Add(ctx, 1, metric.WithAttributes(attribute.String("result", "cancelled")))
+}
+
+func (p *Positions) CanceledDuration(ctx context.Context, duration time.Duration) {
+	p.duration.Record(ctx, duration.Seconds(), metric.WithAttributes(attribute.String("result", "cancelled")))
+}
+
+func (p *Positions) PreflightFailed(ctx context.Context, recheckError bool) {
+	p.requests.Add(ctx, 1, metric.WithAttributes(attribute.String("result", "error")))
+	if recheckError {
+		p.recheckErrors.Add(ctx, 1)
+	}
 }
 
 func RegisterPositionState(provider metric.MeterProvider, state positionState) error {

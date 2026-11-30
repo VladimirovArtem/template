@@ -93,7 +93,8 @@ func newScanHarness(t *testing.T, capacity int, gatewayFactory ...func(*scanHarn
 	if err := telemetry.RegisterPositionState(h.meters, h.pool); err != nil {
 		t.Fatal(err)
 	}
-	h.worker, err = NewWorker(h.repo, h.pool, ScanConfig{Interval: time.Second, StaleAfter: time.Minute, BatchSize: 100},
+	snapshot := func(ctx context.Context, read func(context.Context) error) error { return read(ctx) }
+	h.worker, err = NewWorker(h.repo, snapshot, h.pool, ScanConfig{Interval: time.Second, StaleAfter: time.Minute, BatchSize: 100},
 		func(d time.Duration) Ticker {
 			if d != time.Second {
 				t.Error("wrong ticker interval")
@@ -225,49 +226,6 @@ func TestScannerBatchesAndDuplicates(t *testing.T) {
 		t.Fatal("drain metrics did not match actual requests")
 	}
 	t.Log("250 trips: three queries per walk, rows_read=250; repeated tick: 250 duplicates; drain processed all 250 once")
-}
-
-func TestScannerSkipsMovedTripUntilNextTick(t *testing.T) {
-	t.Parallel()
-	h := newScanHarness(t, 1)
-	h.worker.scanner.config.BatchSize = 1
-	h.signals.requests = make(chan string, 2)
-	first := testTrip(1, h.now.Add(-3*time.Hour))
-	moved := first
-	moved.ReferenceAt = h.now.Add(-2 * time.Hour)
-	firstCursor := &model.StaleTripCursor{ReferenceAt: first.ReferenceAt, ID: first.ID}
-	movedCursor := &model.StaleTripCursor{ReferenceAt: moved.ReferenceAt, ID: moved.ID}
-	next := h.now.Add(time.Second)
-	list := h.repo.EXPECT()
-	gomock.InOrder(
-		list.ListStaleTrips(gomock.Any(), h.now, time.Minute, 1, nil).Return([]model.StaleTrip{first}, nil),
-		list.ListStaleTrips(gomock.Any(), h.now, time.Minute, 1, firstCursor).DoAndReturn(
-			func(ctx context.Context, _ time.Time, _ time.Duration, _ int, _ *model.StaleTripCursor) ([]model.StaleTrip, error) {
-				select {
-				case <-h.signals.requests:
-					return []model.StaleTrip{moved}, nil
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				}
-			}),
-		list.ListStaleTrips(gomock.Any(), h.now, time.Minute, 1, movedCursor).Return(nil, nil),
-		list.ListStaleTrips(gomock.Any(), next, time.Minute, 1, nil).Return([]model.StaleTrip{moved}, nil),
-		list.ListStaleTrips(gomock.Any(), next, time.Minute, 1, movedCursor).Return(nil, nil),
-	)
-	h.gateway.EXPECT().RequestPosition(gomock.Any(), gomock.Any()).Return(nil).Times(2)
-	if rows := h.scan(t); rows != 2 {
-		t.Fatalf("first tick read %d rows, want 2", rows)
-	}
-	metrics := readPositionMetrics(t, h.ctx, h.reader)
-	if countResult(metrics, "tripgo.stale_checks", "queued") != 1 || countResult(metrics, "tripgo.stale_checks", "duplicate") != 1 {
-		t.Fatal("moved trip was queued again within the same tick")
-	}
-	if rows := h.scan(t); rows != 1 {
-		t.Fatalf("next tick read %d rows, want 1", rows)
-	}
-	if err := h.worker.Shutdown(h.ctx); err != nil {
-		t.Fatal(err)
-	}
 }
 
 func TestScannerOverflowStopsAndRestarts(t *testing.T) {

@@ -114,7 +114,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (_ *Contai
 	if err != nil {
 		return nil, err
 	}
-	positionWorker, err := positions.NewWorker(repo, positionPool, positions.ScanConfig{
+	positionWorker, err := positions.NewWorker(repo, tx.ReadSnapshot, positionPool, positions.ScanConfig{
 		Interval:   cfg.Positions.CheckInterval,
 		StaleAfter: cfg.Positions.StaleAfter, BatchSize: cfg.Positions.ScanBatchSize,
 	}, positions.NewTicker, time.Now,

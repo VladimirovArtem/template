@@ -170,6 +170,30 @@ func (mr *MockrequestObserverMockRecorder) Canceled(arg0 any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Canceled", reflect.TypeOf((*MockrequestObserver)(nil).Canceled), arg0)
 }
 
+// CanceledDuration mocks base method.
+func (m *MockrequestObserver) CanceledDuration(arg0 context.Context, arg1 time.Duration) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "CanceledDuration", arg0, arg1)
+}
+
+// CanceledDuration indicates an expected call of CanceledDuration.
+func (mr *MockrequestObserverMockRecorder) CanceledDuration(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CanceledDuration", reflect.TypeOf((*MockrequestObserver)(nil).CanceledDuration), arg0, arg1)
+}
+
+// PreflightFailed mocks base method.
+func (m *MockrequestObserver) PreflightFailed(arg0 context.Context, arg1 bool) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "PreflightFailed", arg0, arg1)
+}
+
+// PreflightFailed indicates an expected call of PreflightFailed.
+func (mr *MockrequestObserverMockRecorder) PreflightFailed(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PreflightFailed", reflect.TypeOf((*MockrequestObserver)(nil).PreflightFailed), arg0, arg1)
+}
+
 // Requested mocks base method.
 func (m *MockrequestObserver) Requested(arg0 context.Context, arg1 string, arg2 time.Duration) {
 	m.ctrl.T.Helper()

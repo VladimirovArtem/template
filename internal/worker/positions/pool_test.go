@@ -1,11 +1,13 @@
 package positions
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -82,23 +84,81 @@ func waitSignal(t *testing.T, ctx context.Context, signal <-chan struct{}) {
 	}
 }
 
-func TestPoolSkipsPushWhenRecheckFails(t *testing.T) {
+func TestPoolRecoversAndReleasesFailedTrips(t *testing.T) {
+	t.Parallel()
+	for _, stage := range []string{"recheck error", "recheck panic", "gateway panic"} {
+		t.Run(stage, func(t *testing.T) {
+			t.Parallel()
+			ctx := poolContext(t)
+			pool, gateway := newTestPool(t, 1, 1, testBudget)
+			ctrl := gomock.NewController(t)
+			checker, observer := NewMockcandidateChecker(ctrl), NewMockrequestObserver(ctrl)
+			pool.checker, pool.observer = checker, observer
+			candidate := testTrip(1, time.Now())
+			failed := make(chan struct{})
+			var logs bytes.Buffer
+			pool.logger = slog.New(slog.NewJSONHandler(&logs, nil))
+			if stage == "gateway panic" {
+				checker.EXPECT().StillStale(gomock.Any(), candidate).Return(true, nil)
+				gateway.EXPECT().RequestPosition(gomock.Any(), gomock.Any()).DoAndReturn(func(context.Context, model.PositionRequest) error {
+					panic("private payload")
+				})
+				observer.EXPECT().Requested(gomock.Any(), "error", gomock.Any()).Do(func(context.Context, string, time.Duration) { close(failed) })
+			} else {
+				checker.EXPECT().StillStale(gomock.Any(), candidate).DoAndReturn(func(context.Context, model.StaleTrip) (bool, error) {
+					if stage == "recheck panic" {
+						panic("private payload")
+					}
+					return false, errors.New("private payload")
+				})
+				observer.EXPECT().PreflightFailed(gomock.Any(), true).Do(func(context.Context, bool) { close(failed) })
+			}
+			pool.Put(ctx, candidate)
+			if err := pool.Start(ctx); err != nil {
+				t.Fatal(err)
+			}
+			waitSignal(t, ctx, failed)
+			checker.EXPECT().StillStale(gomock.Any(), candidate).Return(true, nil)
+			gateway.EXPECT().RequestPosition(gomock.Any(), gomock.Any()).Return(nil)
+			observer.EXPECT().Requested(gomock.Any(), "success", gomock.Any())
+			if result := pool.Put(ctx, candidate); result.Status != Queued {
+				t.Fatalf("failed trip remains in flight: %s", result.Status)
+			}
+			if err := pool.Shutdown(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(logs.String(), "private payload") || strings.Count(logs.String(), `"level":"WARN"`) != 1 {
+				t.Fatalf("unexpected failure diagnostics: %s", &logs)
+			}
+		})
+	}
+}
+
+func TestPoolCancelsClaimedTripAfterStaleRead(t *testing.T) {
 	t.Parallel()
 	ctx := poolContext(t)
 	pool, _ := newTestPool(t, 1, 1, testBudget)
-	checker := NewMockcandidateChecker(gomock.NewController(t))
-	pool.checker = checker
+	ctrl := gomock.NewController(t)
+	checker, observer := NewMockcandidateChecker(ctrl), NewMockrequestObserver(ctrl)
+	pool.checker, pool.observer = checker, observer
 	candidate := testTrip(1, time.Now())
-	checker.EXPECT().StillStale(gomock.Any(), candidate).Return(false, errors.New("database unavailable"))
+	selected := make(chan struct{})
+	checker.EXPECT().StillStale(gomock.Any(), candidate).DoAndReturn(func(checkCtx context.Context, _ model.StaleTrip) (bool, error) {
+		close(selected)
+		<-checkCtx.Done()
+		return true, nil
+	})
+	observer.EXPECT().Canceled(gomock.Any())
 	pool.Put(ctx, candidate)
 	if err := pool.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
+	waitSignal(t, ctx, selected)
+	if !pool.Cancel(ctx, candidate.ID) || pool.Cancel(ctx, candidate.ID) {
+		t.Fatal("expected exactly one cancellation of the claimed trip")
+	}
 	if err := pool.Shutdown(ctx); err != nil {
 		t.Fatal(err)
-	}
-	if pending, active := pool.Snapshot(); pending != 0 || active != 0 {
-		t.Fatalf("after failed recheck: pending=%d active=%d", pending, active)
 	}
 }
 
@@ -158,16 +218,22 @@ func TestPoolConcurrentDuplicateAndSlowPush(t *testing.T) {
 	if queued != 1 || duplicates != 31 {
 		t.Fatalf("concurrent Put: queued=%d duplicates=%d", queued, duplicates)
 	}
-	entered, release := make(chan struct{}), make(chan struct{})
+	entered, canceled, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	observer := NewMockrequestObserver(gomock.NewController(t))
+	pool.observer = observer
+	observer.EXPECT().Canceled(gomock.Any()).Times(2)
+	observer.EXPECT().CanceledDuration(gomock.Any(), gomock.Any())
 	gateway.EXPECT().RequestPosition(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, request model.PositionRequest) error {
 		if request.TripID != trip.ID {
 			t.Error("unexpected trip")
 		}
 		close(entered)
+		<-ctx.Done()
+		close(canceled)
 		select {
 		case <-release:
 			return nil
-		case <-ctx.Done():
+		case <-t.Context().Done():
 			return ctx.Err()
 		}
 	})
@@ -176,8 +242,12 @@ func TestPoolConcurrentDuplicateAndSlowPush(t *testing.T) {
 	}
 	waitSignal(t, ctx, entered)
 	queued, duplicates = concurrentPuts(ctx, pool, trip)
-	if queued != 0 || duplicates != 32 || pool.Cancel(ctx, trip.ID) {
+	if queued != 0 || duplicates != 32 || !pool.Cancel(ctx, trip.ID) {
 		t.Fatalf("in-flight deduplication: queued=%d duplicates=%d", queued, duplicates)
+	}
+	waitSignal(t, ctx, canceled)
+	if pool.Put(ctx, trip).Status != Duplicate || pool.Cancel(ctx, trip.ID) {
+		t.Fatal("canceled in-flight task lost ownership or was canceled twice")
 	}
 	waiting := testTrip(2, trip.ReferenceAt)
 	if result := pool.Put(ctx, waiting); result.Status != Queued || result.Evicted != nil || !pool.Cancel(ctx, waiting.ID) {
@@ -402,10 +472,13 @@ func checkQueueBounds(t *testing.T, pool *Pool) {
 	t.Helper()
 	q := pool.queue
 	q.mu.Lock()
-	valid := len(q.pending) <= q.capacity && cap(q.pending) <= q.capacity && len(q.waiting) == len(q.pending) && len(q.inFlight) <= pool.workers
-	for i, item := range q.pending {
-		_, busy := q.inFlight[item.trip.ID]
-		valid = valid && !busy && item.index == i && q.waiting[item.trip.ID] == item
+	valid := len(q.waiting) <= q.capacity && len(q.inFlight) <= pool.workers
+	for _, h := range []*tripHeap{&q.oldest, &q.newest} {
+		valid = valid && h.Len() == len(q.waiting) && cap(h.items) <= q.capacity
+		for i, item := range h.items {
+			_, busy := q.inFlight[item.trip.ID]
+			valid = valid && !busy && item.index[h.order] == i && q.waiting[item.trip.ID] == item
+		}
 	}
 	q.mu.Unlock()
 	if !valid {

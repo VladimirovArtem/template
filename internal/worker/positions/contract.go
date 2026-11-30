@@ -22,6 +22,8 @@ type candidateChecker interface {
 }
 
 type requestObserver interface {
+	PreflightFailed(context.Context, bool)
+	CanceledDuration(context.Context, time.Duration)
 	Requested(context.Context, string, time.Duration)
 	Canceled(context.Context)
 }

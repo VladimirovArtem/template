@@ -60,7 +60,7 @@ func TestPoolShutdownBeforeStart(t *testing.T) {
 		}
 	}
 	waitPoolDone(t, ctx, pool)
-	if pool.Put(ctx, trip).Status != Closed || pool.Start(ctx) == nil || len(pool.queue.pending) != 0 {
+	if pool.Put(ctx, trip).Status != Closed || pool.Start(ctx) == nil || pool.queue.oldest.Len() != 0 {
 		t.Fatal("pool restarted after shutdown or kept unstarted work")
 	}
 }
@@ -178,7 +178,7 @@ func TestPoolForcedShutdownKeepsInFlightUntilReturn(t *testing.T) {
 	}
 	waitSignal(t, ctx, canceled)
 	pool.queue.mu.Lock()
-	pending, active := len(pool.queue.pending), len(pool.queue.inFlight)
+	pending, active := pool.queue.oldest.Len(), len(pool.queue.inFlight)
 	pool.queue.mu.Unlock()
 	if pending != 0 || active != 1 || pool.Cancel(ctx, trip.ID) || pool.Put(ctx, trip).Status != Closed {
 		t.Fatalf("forced stop: pending=%d in-flight=%d", pending, active)

@@ -23,15 +23,15 @@ type Worker struct {
 	done      chan struct{}
 }
 
-func NewWorker(repo staleRepository, pool *Pool, cfg ScanConfig, newTicker func(time.Duration) Ticker, now func() time.Time, observer scanObserver, tracer trace.Tracer, logger *slog.Logger) (*Worker, error) {
-	if repo == nil || pool == nil || newTicker == nil || now == nil || observer == nil || tracer == nil || logger == nil {
+func NewWorker(repo staleRepository, snapshot func(context.Context, func(context.Context) error) error, pool *Pool, cfg ScanConfig, newTicker func(time.Duration) Ticker, now func() time.Time, observer scanObserver, tracer trace.Tracer, logger *slog.Logger) (*Worker, error) {
+	if repo == nil || snapshot == nil || pool == nil || newTicker == nil || now == nil || observer == nil || tracer == nil || logger == nil {
 		return nil, errors.New("position scanner dependencies must be set")
 	}
 	if cfg.Interval <= 0 || cfg.StaleAfter <= 0 || cfg.StaleAfter%time.Microsecond != 0 || cfg.BatchSize <= 0 {
 		return nil, errors.New("position scan interval and batch size must be positive; stale duration must be positive whole microseconds")
 	}
 	return &Worker{
-		scanner: scanner{repo: repo, pool: pool, config: cfg, now: now, observer: observer, tracer: tracer, logger: logger},
+		scanner: scanner{repo: repo, snapshot: snapshot, pool: pool, config: cfg, now: now, observer: observer, tracer: tracer, logger: logger},
 		pool:    pool, newTicker: newTicker, scanDone: make(chan struct{}), done: make(chan struct{}),
 	}, nil
 }
