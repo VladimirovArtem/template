@@ -13,7 +13,10 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-const tripCollection = "trips"
+const (
+	tripCollection  = "trips"
+	selectOperation = "SELECT"
+)
 
 func checkTraceLink(t *testing.T, spans tracetest.SpanStubs, record map[string]any) (tracetest.SpanStub, tracetest.SpanStub) {
 	t.Helper()
@@ -34,7 +37,7 @@ func checkTraceLink(t *testing.T, spans tracetest.SpanStubs, record map[string]a
 				t.Fatal("prepared SQL collection missing")
 			}
 		}
-		if operation.AsString() == "SELECT" && collection.AsString() == tripCollection {
+		if operation.AsString() == selectOperation && collection.AsString() == tripCollection {
 			database, databaseCount = span, databaseCount+1
 		}
 	}
@@ -56,7 +59,7 @@ func checkDatabaseDuration(t *testing.T, metrics map[string]metricdata.Metrics, 
 	for _, point := range dbDuration.Data.(metricdata.Histogram[float64]).DataPoints {
 		operation, _ := point.Attributes.Value("db.operation.name")
 		collection, _ := point.Attributes.Value("db.collection.name")
-		if operation.AsString() == "SELECT" && collection.AsString() == tripCollection {
+		if operation.AsString() == selectOperation && collection.AsString() == tripCollection {
 			selectCount += point.Count
 		}
 		if strings.Contains(point.Attributes.Encoded(attribute.DefaultEncoder()), id) {

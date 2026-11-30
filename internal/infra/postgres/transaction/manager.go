@@ -34,9 +34,17 @@ func (m *Manager) Do(ctx context.Context, fn func(context.Context) error) (resul
 		}
 		return fn(ctx)
 	}
+	return m.run(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, fn)
+}
+
+func (m *Manager) ReadSnapshot(ctx context.Context, fn func(context.Context) error) error {
+	return m.run(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly}, fn)
+}
+
+func (m *Manager) run(ctx context.Context, options pgx.TxOptions, fn func(context.Context) error) (result error) {
 	ctx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
-	tx, err := m.pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	tx, err := m.pool.BeginTx(ctx, options)
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
 	}
