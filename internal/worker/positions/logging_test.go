@@ -4,31 +4,40 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"strings"
 	"testing"
 	"time"
 
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/VladimirovArtem/template/internal/model"
 )
 
-type testHTTPError struct{}
-
-func (testHTTPError) Error() string   { return "private response payload" }
-func (testHTTPError) HTTPStatus() int { return 503 }
-
 func TestPoolLogsFailureOnce(t *testing.T) {
 	t.Parallel()
+	for _, code := range []codes.Code{codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted} {
+		t.Run(code.String(), func(t *testing.T) {
+			t.Parallel()
+			checkPoolFailureLog(t, code)
+		})
+	}
+}
+
+func checkPoolFailureLog(t *testing.T, code codes.Code) {
+	t.Helper()
 	ctx := poolContext(t)
 	pool, gateway := newTestPool(t, 1, 1, testBudget)
 	var logs bytes.Buffer
 	pool.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 	var sent model.PositionRequest
+	const privateDetail = "private response payload"
 	gateway.EXPECT().RequestPosition(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, input model.PositionRequest) error {
 		sent = input
-		return testHTTPError{}
+		return fmt.Errorf("send position push: %w", status.Error(code, privateDetail))
 	})
 	pool.Put(ctx, testTrip(1, time.Now()))
 	if err := pool.Start(ctx); err != nil {
@@ -42,11 +51,12 @@ func TestPoolLogsFailureOnce(t *testing.T) {
 	decoder := json.NewDecoder(strings.NewReader(data))
 	for decoder.More() {
 		var record struct {
-			Message    string `json:"msg"`
-			Level      string `json:"level"`
-			RequestID  string `json:"request_id"`
-			TripID     string `json:"trip_id"`
-			HTTPStatus int    `json:"http.status_code"`
+			Message   string `json:"msg"`
+			Level     string `json:"level"`
+			RequestID string `json:"request_id"`
+			TripID    string `json:"trip_id"`
+			ErrorType string `json:"error.type"`
+			GRPCCode  int    `json:"rpc.grpc.status_code"`
 		}
 		if err := decoder.Decode(&record); err != nil {
 			t.Fatal(err)
@@ -58,12 +68,13 @@ func TestPoolLogsFailureOnce(t *testing.T) {
 			stops++
 		case "position request failed":
 			failures++
-			if record.Level != "WARN" || record.HTTPStatus != 503 || record.TripID != sent.TripID.String() || record.RequestID != sent.RequestID.String() {
+			if record.Level != "WARN" || record.GRPCCode != int(code) || record.ErrorType != code.String() ||
+				record.TripID != sent.TripID.String() || record.RequestID != sent.RequestID.String() {
 				t.Fatalf("failure log: %+v", record)
 			}
 		}
 	}
-	if failures != 1 || starts != 1 || stops != 1 || strings.Contains(data, "private response payload") {
+	if failures != 1 || starts != 1 || stops != 1 || strings.Contains(data, privateDetail) {
 		t.Fatalf("log counts: failures=%d starts=%d stops=%d", failures, starts, stops)
 	}
 }

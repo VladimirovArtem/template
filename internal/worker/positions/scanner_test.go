@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"go.opentelemetry.io/otel/codes"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -305,6 +306,30 @@ func TestScannerSerialAndRecoversAfterDatabaseError(t *testing.T) {
 	}
 	if peak.Load() != 1 || h.nowCalls.Load() != 2 {
 		t.Fatal("scanner overlapped checks or failed to recover")
+	}
+}
+
+func TestScannerContinuesAfterPanic(t *testing.T) {
+	t.Parallel()
+	h := newScanHarness(t, 2)
+	gomock.InOrder(
+		h.repo.EXPECT().ListStaleTrips(gomock.Any(), h.now, time.Minute, 100, nil).DoAndReturn(
+			func(context.Context, time.Time, time.Duration, int, *model.StaleTripCursor) ([]model.StaleTrip, error) {
+				panic("stale trip query panicked")
+			}),
+		h.repo.EXPECT().ListStaleTrips(gomock.Any(), h.now.Add(time.Second), time.Minute, 100, nil).Return(nil, nil),
+	)
+	for range 2 {
+		if h.scan(t) != 0 {
+			t.Fatal("failed or empty scan reported rows")
+		}
+	}
+	if err := h.worker.StopScanner(h.ctx); err != nil {
+		t.Fatal(err)
+	}
+	spans := h.exporter.GetSpans()
+	if len(spans) != 2 || spans[0].Status.Code != codes.Error || spans[1].Status.Code != codes.Unset {
+		t.Fatalf("unexpected scanner spans: %v", spans)
 	}
 }
 

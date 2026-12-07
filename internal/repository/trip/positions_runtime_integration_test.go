@@ -5,6 +5,7 @@ package trip_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -24,12 +25,14 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/grpc"
 
 	"github.com/VladimirovArtem/template/api"
 	"github.com/VladimirovArtem/template/internal/config"
 	appcontainer "github.com/VladimirovArtem/template/internal/container"
 	"github.com/VladimirovArtem/template/internal/domain/trip"
 	"github.com/VladimirovArtem/template/internal/gateway/push"
+	pushv1 "github.com/VladimirovArtem/template/internal/generated/push/v1"
 	transport "github.com/VladimirovArtem/template/internal/http"
 	"github.com/VladimirovArtem/template/internal/http/health"
 	"github.com/VladimirovArtem/template/internal/http/middleware"
@@ -71,7 +74,7 @@ func (e *runtimePositionEvents) RowsRead(ctx context.Context, count int) {
 }
 
 type runtimePush struct {
-	*httptest.Server
+	addr    string
 	entered chan context.Context
 	release chan struct{}
 	calls   atomic.Int64
@@ -80,28 +83,48 @@ type runtimePush struct {
 func newRuntimePush(t *testing.T, tripID, driverID uuid.UUID) *runtimePush {
 	t.Helper()
 	stub := &runtimePush{entered: make(chan context.Context, 1), release: make(chan struct{})}
-	stub.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Recipient uuid.UUID         `json:"recipient_id"`
-			Data      map[string]string `json:"data"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		_, _ = io.Copy(io.Discard, r.Body)
-		if body.Recipient != driverID || body.Data["trip_id"] != tripID.String() {
+	stub.addr = startRuntimePushServer(t, func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		if req.GetRecipientId() != driverID.String() || req.GetData()["trip_id"] != tripID.String() {
 			t.Error("canceled trip or wrong driver was pushed")
 		}
 		stub.calls.Add(1)
-		stub.entered <- r.Context()
+		stub.entered <- ctx
 		select {
 		case <-stub.release:
-			w.WriteHeader(http.StatusAccepted)
-		case <-r.Context().Done():
+			return &pushv1.SendPushResponse{}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
-	}))
-	t.Cleanup(stub.Close)
+	})
 	return stub
+}
+
+type pushServiceStub struct {
+	pushv1.UnimplementedPushServiceServer
+	send func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error)
+}
+
+func (s *pushServiceStub) SendPush(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+	return s.send(ctx, req)
+}
+
+func startRuntimePushServer(t *testing.T, send func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error)) string {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	pushv1.RegisterPushServiceServer(server, &pushServiceStub{send: send})
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		if err := <-served; err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			t.Error(err)
+		}
+	})
+	return listener.Addr().String()
 }
 
 func TestPositionsRuntimeWithPostgres(t *testing.T) {
@@ -145,11 +168,11 @@ func TestPositionsRuntimeWithPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	pushServer := newRuntimePush(t, primer.ID, primer.DriverID)
-	gateway, err := push.New(pushServer.URL, queryTimeout, traces, meters)
+	gateway, err := push.New(pushServer.addr, queryTimeout, traces, meters)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(gateway.CloseIdleConnections)
+	t.Cleanup(func() { _ = gateway.Close() })
 	events, err := telemetry.NewPositions(meters)
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +204,7 @@ func TestPositionsRuntimeWithPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	router, err := transport.NewRouter(createhandler.New(create.New(repo, tx, uuid.New, time.Now, testEvents), writer), gethandler.New(get.New(repo), writer),
-		finishhandler.New(finish.New(repo, tx, time.Now, testEvents), writer), positioncreatehandler.New(positioncreate.New(repo, tx, func() time.Time { return at }, requests, events), writer),
+		finishhandler.New(finish.New(repo, tx, time.Now, testEvents, nil, nil), writer), positioncreatehandler.New(positioncreate.New(repo, tx, func() time.Time { return at }, requests, events, nil), writer),
 		positionlisthandler.New(positionlist.New(repo), writer), health.New(pool, queryTimeout, writer), writer, instrumentation)
 	if err != nil {
 		t.Fatal(err)
@@ -223,7 +246,7 @@ func TestPositionsRuntimeWithPostgres(t *testing.T) {
 		t.Fatalf("pushes=%d", pushServer.calls.Load())
 	}
 	assertRuntimeSignals(t, ctx, reader, exporter)
-	t.Log("real PostgreSQL → scanner → priority queue → HTTP Push: 2 queued, 1 saved+cancelled, 1 actual Push; scan SQL child and worker span link verified")
+	t.Log("real PostgreSQL → scanner → priority queue → gRPC Push: 2 queued, 1 saved+cancelled, 1 actual Push; scan SQL child and worker span link verified")
 }
 
 func TestPoolSkipsTripsChangedAfterScan(t *testing.T) {
@@ -237,18 +260,17 @@ func TestPoolSkipsTripsChangedAfterScan(t *testing.T) {
 		t.Fatalf("selected %d trips, want 2: %v", len(batch), err)
 	}
 
-	var posts atomic.Int64
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		posts.Add(1)
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	t.Cleanup(server.Close)
+	var sent atomic.Int64
+	pushAddr := startRuntimePushServer(t, func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		sent.Add(1)
+		return &pushv1.SendPushResponse{}, nil
+	})
 	traces, meters := tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider()
-	gateway, err := push.New(server.URL, queryTimeout, traces, meters)
+	gateway, err := push.New(pushAddr, queryTimeout, traces, meters)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(gateway.CloseIdleConnections)
+	t.Cleanup(func() { _ = gateway.Close() })
 	events, err := telemetry.NewPositions(meters)
 	if err != nil {
 		t.Fatal(err)
@@ -259,11 +281,11 @@ func TestPoolSkipsTripsChangedAfterScan(t *testing.T) {
 		t.Fatal(err)
 	}
 	tx := transaction.New(testPool, queryTimeout, logger)
-	save := positioncreate.New(repo, tx, time.Now, pool, events)
+	save := positioncreate.New(repo, tx, time.Now, pool, events, nil)
 	if _, err := save.Execute(ctx, model.CreatePositionInput{TripID: batch[0].ID, RecordedAt: now}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := finish.New(repo, tx, time.Now, testEvents).Execute(ctx, batch[1].ID); err != nil {
+	if _, err := finish.New(repo, tx, time.Now, testEvents, nil, nil).Execute(ctx, batch[1].ID); err != nil {
 		t.Fatal(err)
 	}
 	for _, candidate := range batch {
@@ -277,8 +299,8 @@ func TestPoolSkipsTripsChangedAfterScan(t *testing.T) {
 	if err := pool.Shutdown(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if posts.Load() != 0 {
-		t.Fatalf("sent %d pushes after saving a fresh point and finishing a trip", posts.Load())
+	if sent.Load() != 0 {
+		t.Fatalf("sent %d pushes after saving a fresh point and finishing a trip", sent.Load())
 	}
 }
 
@@ -383,8 +405,10 @@ func TestContainerInitializationAndOccupiedPortWithPostgres(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer collector.Close()
-	pushServer := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("background started before HTTP bind succeeded") }))
-	defer pushServer.Close()
+	pushAddr := startRuntimePushServer(t, func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		t.Error("background started before HTTP bind succeeded")
+		return &pushv1.SendPushResponse{}, nil
+	})
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -393,9 +417,15 @@ func TestContainerInitializationAndOccupiedPortWithPostgres(t *testing.T) {
 	dbConfig := testPool.Config().Copy()
 	dbConfig.ConnConfig.ConnectTimeout = time.Second
 	cfg := config.Config{
-		HTTPAddr: listener.Addr().String(), ShutdownTimeout: queryTimeout, ReadTimeout: queryTimeout, ReadHeaderTimeout: time.Second, WriteTimeout: 2 * queryTimeout, IdleTimeout: queryTimeout, QueryTimeout: queryTimeout, Pool: dbConfig,
+		HTTPAddr: listener.Addr().String(), GRPCAddr: "127.0.0.1:0", ShutdownTimeout: queryTimeout,
+		ReadTimeout: queryTimeout, ReadHeaderTimeout: time.Second, WriteTimeout: 2 * queryTimeout, IdleTimeout: queryTimeout, QueryTimeout: queryTimeout, Pool: dbConfig,
 		Telemetry: config.Telemetry{ServiceName: "trip-service", Endpoint: collector.URL, Protocol: "http/protobuf", ResourceAttributes: "service.namespace=tripgo,deployment.environment=local", Sampler: "always_on"},
-		Positions: config.Positions{CheckInterval: time.Hour, StaleAfter: time.Minute, RequestTimeout: time.Second, Workers: 1, QueueSize: 10, ScanBatchSize: 100, PushURL: pushServer.URL},
+		Positions: config.Positions{CheckInterval: time.Hour, StaleAfter: time.Minute, RequestTimeout: time.Second, Workers: 1, QueueSize: 10, ScanBatchSize: 100, PushGRPCAddr: pushAddr},
+		Kafka: config.Kafka{
+			Brokers: []string{"127.0.0.1:1"}, EventsTopic: "trip.events.v1",
+			CommandsTopic: "trip.commands.v1", DLQTopic: "trip.commands.v1.dlq", ConsumerGroup: "trip-bind-test",
+			PublishTimeout: time.Second,
+		},
 	}
 	invalid := cfg
 	invalid.Positions.ScanBatchSize = 0

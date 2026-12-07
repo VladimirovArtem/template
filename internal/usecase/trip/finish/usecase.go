@@ -12,17 +12,38 @@ import (
 )
 
 type Usecase struct {
-	repo     tripRepository
-	tx       txManager
-	now      func() time.Time
-	observer tripObserver
+	repo          tripRepository
+	tx            txManager
+	now           func() time.Time
+	observer      tripObserver
+	publisher     completionPublisher
+	subscriptions positionSubscriptions
 }
 
-func New(repo tripRepository, tx txManager, now func() time.Time, observer tripObserver) *Usecase {
-	return &Usecase{repo: repo, tx: tx, now: now, observer: observer}
+func New(repo tripRepository, tx txManager, now func() time.Time, observer tripObserver, publisher completionPublisher, subscriptions positionSubscriptions) *Usecase {
+	return &Usecase{repo: repo, tx: tx, now: now, observer: observer, publisher: publisher, subscriptions: subscriptions}
 }
 
 func (u *Usecase) Execute(ctx context.Context, id uuid.UUID) (trip.Trip, error) {
+	finished, err := u.complete(ctx, id)
+	if err != nil {
+		return trip.Trip{}, fmt.Errorf("finish trip: %w", err)
+	}
+	u.observer.Completed(ctx, finished.ID)
+	if u.publisher != nil {
+		u.publisher.PublishCompleted(ctx, finished)
+	}
+	return finished, nil
+}
+
+func (u *Usecase) complete(ctx context.Context, id uuid.UUID) (trip.Trip, error) {
+	if u.subscriptions != nil {
+		unlock, err := u.subscriptions.LockTrip(ctx, id)
+		if err != nil {
+			return trip.Trip{}, err
+		}
+		defer unlock()
+	}
 	var finished trip.Trip
 	err := u.tx.Do(ctx, func(ctx context.Context) error {
 		current, err := u.repo.Get(ctx, id)
@@ -43,8 +64,10 @@ func (u *Usecase) Execute(ctx context.Context, id uuid.UUID) (trip.Trip, error) 
 		return nil
 	})
 	if err != nil {
-		return trip.Trip{}, fmt.Errorf("finish trip: %w", err)
+		return trip.Trip{}, err
 	}
-	u.observer.Completed(ctx, finished.ID)
+	if u.subscriptions != nil {
+		u.subscriptions.CloseTrip(finished.ID)
+	}
 	return finished, nil
 }

@@ -165,6 +165,74 @@ func (mr *MockpositionRepositoryMockRecorder) UpdateLastPositionAt(arg0, arg1, a
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateLastPositionAt", reflect.TypeOf((*MockpositionRepository)(nil).UpdateLastPositionAt), arg0, arg1, arg2)
 }
 
+// MockfinishRepository is a mock of finishRepository interface.
+type MockfinishRepository struct {
+	ctrl     *gomock.Controller
+	recorder *MockfinishRepositoryMockRecorder
+	isgomock struct{}
+}
+
+// MockfinishRepositoryMockRecorder is the mock recorder for MockfinishRepository.
+type MockfinishRepositoryMockRecorder struct {
+	mock *MockfinishRepository
+}
+
+// NewMockfinishRepository creates a new mock instance.
+func NewMockfinishRepository(ctrl *gomock.Controller) *MockfinishRepository {
+	mock := &MockfinishRepository{ctrl: ctrl}
+	mock.recorder = &MockfinishRepositoryMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockfinishRepository) EXPECT() *MockfinishRepositoryMockRecorder {
+	return m.recorder
+}
+
+// AddHistory mocks base method.
+func (m *MockfinishRepository) AddHistory(arg0 context.Context, arg1 model.TripHistory) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "AddHistory", arg0, arg1)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// AddHistory indicates an expected call of AddHistory.
+func (mr *MockfinishRepositoryMockRecorder) AddHistory(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "AddHistory", reflect.TypeOf((*MockfinishRepository)(nil).AddHistory), arg0, arg1)
+}
+
+// Finish mocks base method.
+func (m *MockfinishRepository) Finish(arg0 context.Context, arg1 trip.Trip) (trip.Trip, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Finish", arg0, arg1)
+	ret0, _ := ret[0].(trip.Trip)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// Finish indicates an expected call of Finish.
+func (mr *MockfinishRepositoryMockRecorder) Finish(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Finish", reflect.TypeOf((*MockfinishRepository)(nil).Finish), arg0, arg1)
+}
+
+// Get mocks base method.
+func (m *MockfinishRepository) Get(arg0 context.Context, arg1 uuid.UUID) (trip.Trip, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Get", arg0, arg1)
+	ret0, _ := ret[0].(trip.Trip)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// Get indicates an expected call of Get.
+func (mr *MockfinishRepositoryMockRecorder) Get(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Get", reflect.TypeOf((*MockfinishRepository)(nil).Get), arg0, arg1)
+}
+
 // MocktxManager is a mock of txManager interface.
 type MocktxManager struct {
 	ctrl     *gomock.Controller

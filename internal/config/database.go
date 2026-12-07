@@ -20,5 +20,8 @@ func parseDatabaseURL(rawURL string) (*pgxpool.Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("DATABASE_URL: invalid PostgreSQL connection options")
 	}
+	if pool.HealthCheckPeriod <= 0 {
+		return nil, fmt.Errorf("DATABASE_URL: pool_health_check_period must be positive")
+	}
 	return pool, nil
 }

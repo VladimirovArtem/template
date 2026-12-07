@@ -29,14 +29,14 @@ func (t Trip) Validate() error {
 		{"start_point", t.StartPoint},
 		{"end_point", t.EndPoint},
 	} {
-		if err := point.value.validate(point.name); err != nil {
+		if err := point.value.Validate(point.name); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (p Coordinates) validate(field string) error {
+func (p Coordinates) Validate(field string) error {
 	if math.IsNaN(p.Latitude) || p.Latitude < -90 || p.Latitude > 90 {
 		return &ValidationError{Field: field + ".latitude", Reason: "must be between -90 and 90"}
 	}

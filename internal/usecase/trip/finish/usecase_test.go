@@ -50,6 +50,8 @@ func TestExecute(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			repo, tx := NewMocktripRepository(ctrl), NewMocktxManager(ctrl)
 			observer := NewMocktripObserver(ctrl)
+			publisher := NewMockcompletionPublisher(ctrl)
+			subscriptions := NewMockpositionSubscriptions(ctrl)
 			ctx := t.Context()
 			txCtx := context.WithValue(ctx, transactionContextKey{}, t.Name())
 			now := time.Date(2026, time.November, 1, 12, 0, 0, 0, time.FixedZone("MSK", 3*60*60))
@@ -69,6 +71,12 @@ func TestExecute(t *testing.T) {
 			}
 			expectedSave := current
 			expectedSave.Status, expectedSave.FinishedAt, expectedSave.UpdatedAt = trip.StatusCompleted, &at, at
+			saved := expectedSave
+			savedAt := at.Add(-time.Microsecond)
+			saved.FinishedAt, saved.UpdatedAt = &savedAt, savedAt
+			committed := false
+			unlocked := false
+			subscriptions.EXPECT().LockTrip(ctx, current.ID).Return(func() { unlocked = true }, nil)
 			if tt.beginErr != nil {
 				tx.EXPECT().Do(gomock.Eq(ctx), gomock.Any()).Return(tt.beginErr)
 			} else {
@@ -90,11 +98,12 @@ func TestExecute(t *testing.T) {
 					if callbackErr != nil {
 						return callbackErr
 					}
+					committed = tt.endErr == nil
 					return tt.endErr
 				})
 				read := repo.EXPECT().Get(gomock.Eq(txCtx), current.ID).Return(current, tt.getErr)
 				if tt.getErr == nil && !tt.completed {
-					update := repo.EXPECT().Finish(gomock.Eq(txCtx), expectedSave).After(read).Return(expectedSave, tt.finishErr)
+					update := repo.EXPECT().Finish(gomock.Eq(txCtx), expectedSave).After(read).Return(saved, tt.finishErr)
 					if tt.finishErr == nil {
 						from := trip.StatusActive
 						repo.EXPECT().AddHistory(gomock.Eq(txCtx), model.TripHistory{
@@ -105,12 +114,25 @@ func TestExecute(t *testing.T) {
 			}
 			if tt.wantErr == nil {
 				observer.EXPECT().Completed(gomock.Eq(ctx), current.ID)
+				closed := subscriptions.EXPECT().CloseTrip(current.ID).Do(func(uuid.UUID) {
+					if !committed || unlocked {
+						t.Error("subscriptions must close after commit while the trip is locked")
+					}
+				})
+				publisher.EXPECT().PublishCompleted(gomock.Eq(ctx), saved).After(closed).Do(func(context.Context, trip.Trip) {
+					if !committed || !unlocked {
+						t.Error("Kafka publication must follow commit and lock release")
+					}
+				})
 			}
-			got, err := finish.New(repo, tx, func() time.Time { return now }, observer).Execute(ctx, current.ID)
+			got, err := finish.New(repo, tx, func() time.Time { return now }, observer, publisher, subscriptions).Execute(ctx, current.ID)
+			if !unlocked {
+				t.Error("trip lock was not released")
+			}
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("Execute() error = %v, want %v", err, tt.wantErr)
 			}
-			want := expectedSave
+			want := saved
 			if tt.wantErr != nil {
 				want = trip.Trip{}
 			}

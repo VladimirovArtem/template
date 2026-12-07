@@ -1,9 +1,20 @@
 .PHONY: generate build run migrate migrate-status migrate-down test test-integration lint
 
+PUSH_PROTO_GO_PACKAGE := github.com/VladimirovArtem/template/internal/generated/push/v1
+
 generate:
-	mkdir -p api
+	mkdir -p api internal/generated
 	go tool oapi-codegen -config config/oapi-codegen.yaml contracts/openapi/trip-service.openapi.yaml
-	go generate ./internal/usecase/... ./internal/http/... ./internal/infra/telemetry/... ./internal/worker/... ./internal/container/...
+	@set -e; plugins=$$(mktemp -d); trap 'rm -rf "$$plugins"' EXIT; \
+		go build -o "$$plugins/" google.golang.org/protobuf/cmd/protoc-gen-go google.golang.org/grpc/cmd/protoc-gen-go-grpc; \
+		protoc --plugin=protoc-gen-go="$$plugins/protoc-gen-go" \
+			--plugin=protoc-gen-go-grpc="$$plugins/protoc-gen-go-grpc" \
+			--go_out=internal/generated --go_opt=paths=source_relative \
+			--go_opt=Mpush/v1/push.proto=$(PUSH_PROTO_GO_PACKAGE) \
+			--go-grpc_out=internal/generated --go-grpc_opt=paths=source_relative \
+			--go-grpc_opt=Mpush/v1/push.proto=$(PUSH_PROTO_GO_PACKAGE) \
+			-I contracts/proto contracts/proto/trip/v1/trip_service.proto contracts/proto/push/v1/push.proto
+	go generate ./internal/usecase/... ./internal/http/... ./internal/grpc/... ./internal/infra/telemetry/... ./internal/infra/kafka/... ./internal/consumer/... ./internal/worker/... ./internal/container/...
 
 build:
 	mkdir -p bin
