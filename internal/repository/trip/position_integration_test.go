@@ -69,7 +69,7 @@ func TestPositionsRouteAndLastTime(t *testing.T) {
 	if err != nil || !reflect.DeepEqual(points, want) {
 		t.Fatalf("sorted route = %+v, %v; want %+v", points, err, want)
 	}
-	finished, err := finish.New(repo, tx, time.Now, testEvents).Execute(ctx, created.ID)
+	finished, err := finish.New(repo, tx, time.Now, testEvents, nil, nil).Execute(ctx, created.ID)
 	if err != nil || finished.LastPositionAt == nil || !finished.LastPositionAt.Equal(now) {
 		t.Fatalf("finished trip: %+v, %v", finished, err)
 	}

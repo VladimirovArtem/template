@@ -145,3 +145,56 @@ func (mr *MocktripObserverMockRecorder) Created(arg0, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Created", reflect.TypeOf((*MocktripObserver)(nil).Created), arg0, arg1)
 }
+
+// MockcommandRepository is a mock of commandRepository interface.
+type MockcommandRepository struct {
+	ctrl     *gomock.Controller
+	recorder *MockcommandRepositoryMockRecorder
+	isgomock struct{}
+}
+
+// MockcommandRepositoryMockRecorder is the mock recorder for MockcommandRepository.
+type MockcommandRepositoryMockRecorder struct {
+	mock *MockcommandRepository
+}
+
+// NewMockcommandRepository creates a new mock instance.
+func NewMockcommandRepository(ctrl *gomock.Controller) *MockcommandRepository {
+	mock := &MockcommandRepository{ctrl: ctrl}
+	mock.recorder = &MockcommandRepositoryMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockcommandRepository) EXPECT() *MockcommandRepositoryMockRecorder {
+	return m.recorder
+}
+
+// LockCommand mocks base method.
+func (m *MockcommandRepository) LockCommand(arg0 context.Context, arg1 uuid.UUID) (bool, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LockCommand", arg0, arg1)
+	ret0, _ := ret[0].(bool)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LockCommand indicates an expected call of LockCommand.
+func (mr *MockcommandRepositoryMockRecorder) LockCommand(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LockCommand", reflect.TypeOf((*MockcommandRepository)(nil).LockCommand), arg0, arg1)
+}
+
+// SaveCommand mocks base method.
+func (m *MockcommandRepository) SaveCommand(arg0 context.Context, arg1, arg2 uuid.UUID) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SaveCommand", arg0, arg1, arg2)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// SaveCommand indicates an expected call of SaveCommand.
+func (mr *MockcommandRepositoryMockRecorder) SaveCommand(arg0, arg1, arg2 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SaveCommand", reflect.TypeOf((*MockcommandRepository)(nil).SaveCommand), arg0, arg1, arg2)
+}

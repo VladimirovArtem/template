@@ -29,8 +29,9 @@ const (
 )
 
 type tripHeap struct {
-	items []*entry
-	order heapOrder
+	items    []*entry
+	order    heapOrder
+	capacity int
 }
 
 func (h tripHeap) Len() int { return len(h.items) }
@@ -48,7 +49,14 @@ func (h tripHeap) Swap(i, j int) {
 
 func (h *tripHeap) Push(value any) {
 	item := value.(*entry)
-	item.index[h.order] = h.Len()
+	size := len(h.items)
+	if size == cap(h.items) {
+		capacity := size + min(max(1, size), h.capacity-size)
+		items := make([]*entry, size, capacity)
+		copy(items, h.items)
+		h.items = items
+	}
+	item.index[h.order] = size
 	h.items = append(h.items, item)
 }
 

@@ -16,7 +16,12 @@ type telemetryShutdown interface {
 }
 
 type pushClient interface {
-	CloseIdleConnections()
+	Close() error
+}
+
+type kafkaClient interface {
+	LeaveGroupContext(context.Context) error
+	Close()
 }
 
 type databasePool interface {

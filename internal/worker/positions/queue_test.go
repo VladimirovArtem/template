@@ -3,6 +3,7 @@ package positions
 import (
 	"context"
 	"errors"
+	"math"
 	"strconv"
 	"testing"
 	"time"
@@ -20,6 +21,21 @@ func testTrip(id byte, at time.Time) model.StaleTrip {
 	driverID := tripID
 	driverID[0] = 1
 	return model.StaleTrip{ID: tripID, DriverID: driverID, ReferenceAt: at}
+}
+
+func TestQueueAllocatesOnDemand(t *testing.T) {
+	t.Parallel()
+	q := newQueue(math.MaxInt)
+	want := testTrip(1, time.Now())
+	if result := queuePut(q, want); result.Status != Queued {
+		t.Fatalf("Put: %+v", result)
+	}
+	q.close()
+	got, ok := q.take(t.Context())
+	if !ok || got.StaleTrip != want {
+		t.Fatalf("take: %+v, %t", got.StaleTrip, ok)
+	}
+	q.complete(got.ID)
 }
 
 func TestQueuePriority(t *testing.T) {

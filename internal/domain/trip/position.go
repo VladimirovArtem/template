@@ -18,7 +18,7 @@ func (p Position) Validate(now time.Time) error {
 	if p.TripID == uuid.Nil {
 		return &ValidationError{Field: "trip_id", Reason: "must be a non-zero UUID"}
 	}
-	if err := p.Coordinates.validate("coordinates"); err != nil {
+	if err := p.Coordinates.Validate("coordinates"); err != nil {
 		return err
 	}
 	if p.RecordedAt.IsZero() {

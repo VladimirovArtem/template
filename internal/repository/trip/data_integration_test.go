@@ -30,10 +30,11 @@ func newPositionSaver(t *testing.T, repo *repository.Repository, tx *transaction
 	if err != nil {
 		t.Fatal(err)
 	}
-	gateway, err := push.New("http://push.invalid", queryTimeout, traces, meters)
+	gateway, err := push.New("push.invalid:9095", queryTimeout, traces, meters)
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = gateway.Close() })
 	pool, err := positions.New(gateway, repo, 1, 1, queryTimeout, slog.New(slog.NewJSONHandler(io.Discard, nil)), observer, traces.Tracer("test"))
 	if err != nil {
 		t.Fatal(err)
@@ -44,9 +45,8 @@ func newPositionSaver(t *testing.T, repo *repository.Repository, tx *transaction
 		if err := pool.Shutdown(ctx); err != nil {
 			t.Error(err)
 		}
-		gateway.CloseIdleConnections()
 	})
-	return positioncreate.New(repo, tx, now, pool, observer)
+	return positioncreate.New(repo, tx, now, pool, observer, nil)
 }
 
 func testContext(t *testing.T) context.Context {

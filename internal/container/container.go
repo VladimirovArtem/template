@@ -13,9 +13,19 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"go.opentelemetry.io/otel"
+	"google.golang.org/grpc"
 
 	"github.com/VladimirovArtem/template/internal/config"
+	"github.com/VladimirovArtem/template/internal/consumer/tripcommands"
 	"github.com/VladimirovArtem/template/internal/gateway/push"
+	grpcserver "github.com/VladimirovArtem/template/internal/grpc"
+	tripgrpc "github.com/VladimirovArtem/template/internal/grpc/trip"
+	grpcaddposition "github.com/VladimirovArtem/template/internal/grpc/trip/addposition"
+	grpccreate "github.com/VladimirovArtem/template/internal/grpc/trip/create"
+	grpcfinish "github.com/VladimirovArtem/template/internal/grpc/trip/finish"
+	grpcget "github.com/VladimirovArtem/template/internal/grpc/trip/get"
+	grpclistpositions "github.com/VladimirovArtem/template/internal/grpc/trip/listpositions"
+	"github.com/VladimirovArtem/template/internal/grpc/trip/watchpositions"
 	transport "github.com/VladimirovArtem/template/internal/http"
 	"github.com/VladimirovArtem/template/internal/http/health"
 	"github.com/VladimirovArtem/template/internal/http/middleware"
@@ -25,9 +35,11 @@ import (
 	createhandler "github.com/VladimirovArtem/template/internal/http/trip/create"
 	finishhandler "github.com/VladimirovArtem/template/internal/http/trip/finish"
 	gethandler "github.com/VladimirovArtem/template/internal/http/trip/get"
+	"github.com/VladimirovArtem/template/internal/infra/kafka"
 	"github.com/VladimirovArtem/template/internal/infra/postgres/transaction"
 	"github.com/VladimirovArtem/template/internal/infra/telemetry"
 	"github.com/VladimirovArtem/template/internal/logging"
+	"github.com/VladimirovArtem/template/internal/positionstream"
 	triprepo "github.com/VladimirovArtem/template/internal/repository/trip"
 	positioncreate "github.com/VladimirovArtem/template/internal/usecase/position/create"
 	positionlist "github.com/VladimirovArtem/template/internal/usecase/position/list"
@@ -38,17 +50,24 @@ import (
 )
 
 type Container struct {
-	server          *http.Server
-	pool            databasePool
-	logger          *slog.Logger
-	shutdownTimeout time.Duration
-	telemetry       telemetryShutdown
-	positions       positionWorker
-	push            pushClient
-	shutdownOnce    sync.Once
-	shutdownDone    chan struct{}
-	shutdownErr     error
-	shutdownContext context.Context
+	server             *http.Server
+	grpcServer         *grpc.Server
+	grpcAddr           string
+	stopControlStreams func()
+	pool               databasePool
+	logger             *slog.Logger
+	shutdownTimeout    time.Duration
+	telemetry          telemetryShutdown
+	positions          positionWorker
+	subscriptions      *positionstream.Registry
+	push               pushClient
+	kafka              kafkaClient
+	commands           *tripcommands.Consumer
+	stopCommands       func(context.Context)
+	shutdownOnce       sync.Once
+	shutdownDone       chan struct{}
+	shutdownErr        error
+	shutdownContext    context.Context
 }
 
 func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (_ *Container, err error) {
@@ -60,9 +79,11 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (_ *Contai
 		logger.LogAttrs(ctx, slog.LevelWarn, "telemetry export failed", logging.ErrorAttrs(err)...)
 	}))
 	c := &Container{
+		grpcAddr:        cfg.GRPCAddr,
 		logger:          logger,
 		shutdownTimeout: cfg.ShutdownTimeout,
 		telemetry:       providers,
+		subscriptions:   positionstream.New(),
 		server: &http.Server{
 			Addr:              cfg.HTTPAddr,
 			ReadTimeout:       cfg.ReadTimeout,
@@ -104,7 +125,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (_ *Contai
 	if err != nil {
 		return nil, err
 	}
-	pushGateway, err := push.New(cfg.Positions.PushURL, cfg.Positions.RequestTimeout, providers.Traces, providers.Metrics)
+	pushGateway, err := push.New(cfg.Positions.PushGRPCAddr, cfg.Positions.RequestTimeout, providers.Traces, providers.Metrics)
 	if err != nil {
 		return nil, fmt.Errorf("initialize push gateway: %w", err)
 	}
@@ -126,21 +147,55 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (_ *Contai
 	if err := telemetry.RegisterPositionState(providers.Metrics, positionPool); err != nil {
 		return nil, err
 	}
+	broker, err := kafka.NewClient(cfg.Kafka.Brokers, cfg.Kafka.ConsumerGroup, cfg.Kafka.CommandsTopic, cfg.Kafka.DLQTopic)
+	if err != nil {
+		return nil, fmt.Errorf("initialize Kafka client: %w", err)
+	}
+	c.kafka = broker
+	if err := kafka.RegisterConsumerLag(providers.Metrics, broker, cfg.Kafka.ConsumerGroup, cfg.Kafka.CommandsTopic,
+		cfg.Kafka.PublishTimeout, logger); err != nil {
+		return nil, fmt.Errorf("register Kafka consumer lag: %w", err)
+	}
+	publisher, err := kafka.NewPublisher(broker, cfg.Kafka.EventsTopic, cfg.Kafka.PublishTimeout, logger, providers.Traces, providers.Metrics)
+	if err != nil {
+		return nil, fmt.Errorf("initialize trip event publisher: %w", err)
+	}
 	writer := response.New(logger)
 	instrumentation, err := middleware.New(logger, writer, providers.Traces, providers.Metrics)
 	if err != nil {
 		return nil, err
 	}
+	createTrip := create.New(repo, tx, uuid.New, time.Now, trips)
+	c.commands, err = tripcommands.New(broker, create.NewCommands(createTrip, repo), cfg.Kafka.DLQTopic,
+		cfg.Kafka.PublishTimeout, logger, providers.Traces, providers.Metrics)
+	if err != nil {
+		return nil, err
+	}
+	getTrip := get.New(repo)
+	finishTrip := finish.New(repo, tx, time.Now, trips, publisher, c.subscriptions)
+	addPosition := positioncreate.New(repo, tx, time.Now, positionPool, positionEvents, c.subscriptions)
+	listPositions := positionlist.New(repo)
 	c.server.Handler, err = transport.NewRouter(
-		createhandler.New(create.New(repo, tx, uuid.New, time.Now, trips), writer),
-		gethandler.New(get.New(repo), writer),
-		finishhandler.New(finish.New(repo, tx, time.Now, trips), writer),
-		positioncreatehandler.New(positioncreate.New(repo, tx, time.Now, positionPool, positionEvents), writer),
-		positionlisthandler.New(positionlist.New(repo), writer),
+		createhandler.New(createTrip, writer),
+		gethandler.New(getTrip, writer),
+		finishhandler.New(finishTrip, writer),
+		positioncreatehandler.New(addPosition, writer),
+		positionlisthandler.New(listPositions, writer),
 		health.New(pool, cfg.QueryTimeout, writer), writer, instrumentation,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("initialize HTTP routes: %w", err)
+	}
+	c.grpcServer, c.stopControlStreams, err = grpcserver.New(ctx, &tripgrpc.Service{
+		Create: grpccreate.New(createTrip),
+		Get:    grpcget.New(getTrip),
+		Finish: grpcfinish.New(finishTrip),
+		Add:    grpcaddposition.New(addPosition),
+		List:   grpclistpositions.New(listPositions),
+		Watch:  watchpositions.New(getTrip, c.subscriptions),
+	}, logger, providers.Traces, providers.Metrics)
+	if err != nil {
+		return nil, fmt.Errorf("initialize gRPC server: %w", err)
 	}
 	pingCtx, cancel := context.WithTimeout(ctx, cfg.Pool.ConnConfig.ConnectTimeout)
 	err = pool.Ping(pingCtx)

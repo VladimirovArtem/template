@@ -23,3 +23,8 @@ type txManager interface {
 type tripObserver interface {
 	Created(context.Context, uuid.UUID)
 }
+
+type commandRepository interface {
+	LockCommand(context.Context, uuid.UUID) (bool, error)
+	SaveCommand(context.Context, uuid.UUID, uuid.UUID) error
+}
