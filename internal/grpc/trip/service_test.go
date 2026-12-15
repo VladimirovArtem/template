@@ -4,236 +4,312 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
-	"log/slog"
-	"net"
-	"strings"
+	"math"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"go.opentelemetry.io/otel/metric"
-	metricnoop "go.opentelemetry.io/otel/metric/noop"
-	"go.opentelemetry.io/otel/trace"
-	tracenoop "go.opentelemetry.io/otel/trace/noop"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/mock/gomock"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
-	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/proto"
-	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/VladimirovArtem/template/internal/domain/trip"
 	tripv1 "github.com/VladimirovArtem/template/internal/generated/trip/v1"
-	grpcserver "github.com/VladimirovArtem/template/internal/grpc"
-	tripgrpc "github.com/VladimirovArtem/template/internal/grpc/trip"
-	"github.com/VladimirovArtem/template/internal/grpc/trip/addposition"
-	"github.com/VladimirovArtem/template/internal/grpc/trip/create"
-	"github.com/VladimirovArtem/template/internal/grpc/trip/finish"
-	"github.com/VladimirovArtem/template/internal/grpc/trip/get"
-	"github.com/VladimirovArtem/template/internal/grpc/trip/listpositions"
 	"github.com/VladimirovArtem/template/internal/model"
 )
 
-type fixture struct {
-	ctx    context.Context
-	conn   *grpc.ClientConn
-	create *MockCreateTrip
-	get    *MockTripByID
-	finish *MockTripByID
-	add    *MockAddPosition
-	list   *MockListPositions
+type unaryCase struct {
+	name     string
+	err      error
+	wantCode codes.Code
 }
 
-func newFixture(t *testing.T) fixture {
+func unaryCases() []unaryCase {
+	validation := &trip.ValidationError{Field: "price", Reason: "must be non-negative"}
+	upstream := status.Error(codes.ResourceExhausted, "private upstream detail")
+	wrapped := func(err error) error {
+		return fmt.Errorf("private operation: %w", err)
+	}
+
+	return []unaryCase{
+		{"success", nil, codes.OK},
+		{"validation", wrapped(validation), codes.InvalidArgument},
+		{"invalid input", wrapped(trip.ErrInvalidInput), codes.InvalidArgument},
+		{"not found", wrapped(trip.ErrNotFound), codes.NotFound},
+		{"completed", wrapped(trip.ErrCompleted), codes.FailedPrecondition},
+		{"driver busy", wrapped(trip.ErrDriverBusy), codes.AlreadyExists},
+		{"database timeout", wrapped(context.DeadlineExceeded), codes.Internal},
+		{"database cancellation", wrapped(context.Canceled), codes.Internal},
+		{"upstream resource exhausted", wrapped(upstream), codes.Internal},
+		{"internal", wrapped(errors.New("private database detail")), codes.Internal},
+	}
+}
+
+func (tt unaryCase) check(t *testing.T, got proto.Message, err error, want proto.Message) {
 	t.Helper()
-	logger := slog.New(slog.NewJSONHandler(io.Discard, nil))
-	return startRPC(t, logger, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider())
+
+	if tt.wantCode != codes.OK {
+		require.Error(t, err)
+		assert.Equal(t, tt.wantCode, status.Code(err))
+		assert.NotContains(t, err.Error(), "private")
+		assert.Nil(t, got)
+
+		return
+	}
+
+	require.NoError(t, err)
+	assert.True(t, proto.Equal(want, got), "want %v, got %v", want, got)
 }
 
-func startRPC(t *testing.T, logger *slog.Logger, traces trace.TracerProvider, meters metric.MeterProvider) fixture {
-	t.Helper()
-	ctrl := gomock.NewController(t)
-	f := fixture{
-		create: NewMockCreateTrip(ctrl), get: NewMockTripByID(ctrl), finish: NewMockTripByID(ctrl),
-		add: NewMockAddPosition(ctrl), list: NewMockListPositions(ctrl),
-	}
-	server, _, err := grpcserver.New(t.Context(), &tripgrpc.Service{
-		Create: create.New(f.create), Get: get.New(f.get), Finish: finish.New(f.finish),
-		Add: addposition.New(f.add), List: listpositions.New(f.list),
-	}, logger, traces, meters)
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener := bufconn.Listen(1 << 20)
-	served := make(chan error, 1)
-	go func() { served <- server.Serve(listener) }()
-	t.Cleanup(func() {
-		server.Stop()
-		if err := <-served; err != nil && !errors.Is(err, grpc.ErrServerStopped) {
-			t.Error(err)
-		}
-	})
-	conn, err := grpc.NewClient("passthrough:///bufconn", grpc.WithTransportCredentials(insecure.NewCredentials()),
-		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	t.Cleanup(cancel)
-	f.ctx, f.conn = ctx, conn
-	return f
-}
-
-func TestUnaryMethods(t *testing.T) {
-	f := newFixture(t)
-	id, userID, driverID := uuid.New(), uuid.New(), uuid.New()
-	startedAt := time.Date(2026, 12, 6, 9, 0, 0, 123456789, time.UTC)
-	recordedAt, finishedAt := startedAt.Add(time.Minute), startedAt.Add(2*time.Minute)
-	start := &tripv1.Coordinates{Latitude: 55.75, Longitude: 37.61}
-	end := &tripv1.Coordinates{Latitude: 59.94, Longitude: 30.31}
-	createInput := model.CreateTripInput{
-		UserID: userID, DriverID: driverID, Price: 1 << 34,
+func activeTrip() (trip.Trip, *tripv1.Trip) {
+	active := trip.Trip{
+		ID:         uuid.New(),
+		UserID:     uuid.New(),
+		DriverID:   uuid.New(),
 		StartPoint: trip.Coordinates{Latitude: 55.75, Longitude: 37.61},
 		EndPoint:   trip.Coordinates{Latitude: 59.94, Longitude: 30.31},
+		Price:      math.MaxInt64,
+		Status:     trip.StatusActive,
+		StartedAt:  time.Date(2026, 12, 6, 9, 0, 0, 123456789, time.UTC),
 	}
-	active := trip.Trip{
-		ID: id, UserID: userID, DriverID: driverID, Price: createInput.Price,
-		StartPoint: createInput.StartPoint, EndPoint: createInput.EndPoint,
-		Status: trip.StatusActive, StartedAt: startedAt,
-	}
-	finished := active
-	finished.Status, finished.LastPositionAt, finished.FinishedAt = trip.StatusCompleted, &recordedAt, &finishedAt
-	wantActive := &tripv1.Trip{
-		Id: id.String(), UserId: userID.String(), DriverId: driverID.String(), Price: createInput.Price,
-		StartPoint: start, EndPoint: end, Status: tripv1.TripStatus_TRIP_STATUS_ACTIVE, StartedAt: timestamppb.New(startedAt),
-	}
-	wantFinished := proto.CloneOf(wantActive)
-	wantFinished.Status = tripv1.TripStatus_TRIP_STATUS_COMPLETED
-	wantFinished.LastPositionAt, wantFinished.FinishedAt = timestamppb.New(recordedAt), timestamppb.New(finishedAt)
-	position := trip.Position{ID: 1 << 35, TripID: id, Coordinates: createInput.StartPoint, RecordedAt: recordedAt}
-	nextPosition := position
-	nextPosition.ID++
-	nextPosition.RecordedAt = recordedAt.Add(time.Second)
-	wantPosition := &tripv1.Position{Id: position.ID, TripId: id.String(), Coordinates: start, RecordedAt: timestamppb.New(recordedAt)}
-	wantNextPosition := proto.CloneOf(wantPosition)
-	wantNextPosition.Id, wantNextPosition.RecordedAt = nextPosition.ID, timestamppb.New(nextPosition.RecordedAt)
 
-	cases := []struct {
-		method   string
-		request  proto.Message
-		response proto.Message
-		want     proto.Message
-		expect   func(error)
-	}{
-		{
-			tripv1.TripService_CreateTrip_FullMethodName,
-			&tripv1.CreateTripRequest{UserId: userID.String(), DriverId: driverID.String(), StartPoint: start, EndPoint: end, Price: createInput.Price},
-			&tripv1.Trip{}, wantActive,
-			func(err error) { f.create.EXPECT().Execute(gomock.Any(), createInput).Return(active, err) },
-		},
-		{
-			tripv1.TripService_GetTrip_FullMethodName, &tripv1.GetTripRequest{TripId: id.String()}, &tripv1.Trip{}, wantActive,
-			func(err error) { f.get.EXPECT().Execute(gomock.Any(), id).Return(active, err) },
-		},
-		{
-			tripv1.TripService_FinishTrip_FullMethodName, &tripv1.FinishTripRequest{TripId: id.String()}, &tripv1.Trip{}, wantFinished,
-			func(err error) { f.finish.EXPECT().Execute(gomock.Any(), id).Return(finished, err) },
-		},
-		{
-			tripv1.TripService_AddPosition_FullMethodName,
-			&tripv1.AddPositionRequest{TripId: id.String(), Coordinates: start, RecordedAt: timestamppb.New(recordedAt)},
-			&tripv1.Position{}, wantPosition,
-			func(err error) {
-				f.add.EXPECT().Execute(gomock.Any(), model.CreatePositionInput{
-					TripID: id, Coordinates: position.Coordinates, RecordedAt: recordedAt,
-				}).Return(position, err)
-			},
-		},
-		{
-			tripv1.TripService_ListPositions_FullMethodName, &tripv1.ListPositionsRequest{TripId: id.String()},
-			&tripv1.ListPositionsResponse{}, &tripv1.ListPositionsResponse{Positions: []*tripv1.Position{wantPosition, wantNextPosition}},
-			func(err error) {
-				f.list.EXPECT().Execute(gomock.Any(), id).Return([]trip.Position{position, nextPosition}, err)
-			},
-		},
+	want := &tripv1.Trip{
+		Id:         active.ID.String(),
+		UserId:     active.UserID.String(),
+		DriverId:   active.DriverID.String(),
+		StartPoint: &tripv1.Coordinates{Latitude: 55.75, Longitude: 37.61},
+		EndPoint:   &tripv1.Coordinates{Latitude: 59.94, Longitude: 30.31},
+		Price:      math.MaxInt64,
+		Status:     tripv1.TripStatus_TRIP_STATUS_ACTIVE,
+		StartedAt:  timestamppb.New(active.StartedAt),
 	}
-	for _, tt := range cases {
-		_, method, _ := strings.Cut(strings.TrimPrefix(tt.method, "/"), "/")
-		t.Run(method, func(t *testing.T) {
-			t.Run("success", func(t *testing.T) {
-				tt.expect(nil)
-				if err := f.conn.Invoke(f.ctx, tt.method, tt.request, tt.response); err != nil {
-					t.Fatal(err)
-				}
-				if !proto.Equal(tt.response, tt.want) {
-					t.Fatalf("response = %v, want %v", tt.response, tt.want)
-				}
-			})
-			checkErrorMapping(t, func(err error) error {
-				tt.expect(err)
-				return f.conn.Invoke(f.ctx, tt.method, tt.request, tt.response)
-			})
+
+	return active, want
+}
+
+func TestCreateTrip(t *testing.T) {
+	active, want := activeTrip()
+	input := model.CreateTripInput{
+		UserID:     active.UserID,
+		DriverID:   active.DriverID,
+		StartPoint: active.StartPoint,
+		EndPoint:   active.EndPoint,
+		Price:      active.Price,
+	}
+	req := &tripv1.CreateTripRequest{
+		UserId:     want.UserId,
+		DriverId:   want.DriverId,
+		StartPoint: want.StartPoint,
+		EndPoint:   want.EndPoint,
+		Price:      want.Price,
+	}
+
+	for _, tt := range unaryCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.create.EXPECT().Execute(gomock.Any(), input).Return(active, tt.err)
+
+			got, err := f.client.CreateTrip(f.ctx, req)
+
+			tt.check(t, got, err, want)
 		})
 	}
 }
 
-func checkErrorMapping(t *testing.T, call func(error) error) {
-	t.Helper()
-	for _, tt := range []struct {
-		name string
-		err  error
-		code codes.Code
-	}{
-		{"validation", &trip.ValidationError{Field: "price", Reason: "must be non-negative"}, codes.InvalidArgument},
-		{"invalid input", trip.ErrInvalidInput, codes.InvalidArgument},
-		{"not found", trip.ErrNotFound, codes.NotFound},
-		{"completed", trip.ErrCompleted, codes.FailedPrecondition},
-		{"driver busy", trip.ErrDriverBusy, codes.AlreadyExists},
-		{"database timeout", context.DeadlineExceeded, codes.Internal},
-		{"database cancellation", context.Canceled, codes.Internal},
-		{"upstream resource exhausted", status.Error(codes.ResourceExhausted, "private upstream detail"), codes.Internal},
-		{"internal", errors.New("private database detail"), codes.Internal},
-	} {
+func TestGetTrip(t *testing.T) {
+	active, want := activeTrip()
+	req := &tripv1.GetTripRequest{TripId: active.ID.String()}
+
+	for _, tt := range unaryCases() {
 		t.Run(tt.name, func(t *testing.T) {
-			err := call(fmt.Errorf("private operation: %w", tt.err))
-			if status.Code(err) != tt.code || strings.Contains(err.Error(), "private") {
-				t.Fatalf("status = %v, want %s without internal details", err, tt.code)
-			}
+			f := newFixture(t)
+			f.get.EXPECT().Execute(gomock.Any(), active.ID).Return(active, tt.err)
+
+			got, err := f.client.GetTrip(f.ctx, req)
+
+			tt.check(t, got, err, want)
+		})
+	}
+}
+
+func TestFinishTrip(t *testing.T) {
+	finished, want := activeTrip()
+	recordedAt := finished.StartedAt.Add(time.Minute)
+	finishedAt := recordedAt.Add(time.Minute)
+	finished.Status = trip.StatusCompleted
+	finished.LastPositionAt = &recordedAt
+	finished.FinishedAt = &finishedAt
+
+	req := &tripv1.FinishTripRequest{TripId: finished.ID.String()}
+	want.Status = tripv1.TripStatus_TRIP_STATUS_COMPLETED
+	want.LastPositionAt = timestamppb.New(recordedAt)
+	want.FinishedAt = timestamppb.New(finishedAt)
+
+	for _, tt := range unaryCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.finish.EXPECT().Execute(gomock.Any(), finished.ID).Return(finished, tt.err)
+
+			got, err := f.client.FinishTrip(f.ctx, req)
+
+			tt.check(t, got, err, want)
+		})
+	}
+}
+
+func TestAddPosition(t *testing.T) {
+	input := model.CreatePositionInput{
+		TripID:      uuid.New(),
+		Coordinates: trip.Coordinates{Latitude: 55.75, Longitude: 37.61},
+		RecordedAt:  time.Date(2026, 12, 6, 9, 1, 0, 123456789, time.UTC),
+	}
+	saved := trip.Position{
+		ID:          math.MaxInt64,
+		TripID:      input.TripID,
+		Coordinates: input.Coordinates,
+		RecordedAt:  input.RecordedAt,
+	}
+
+	req := &tripv1.AddPositionRequest{
+		TripId:      input.TripID.String(),
+		Coordinates: &tripv1.Coordinates{Latitude: 55.75, Longitude: 37.61},
+		RecordedAt:  timestamppb.New(input.RecordedAt),
+	}
+	want := &tripv1.Position{
+		Id:          saved.ID,
+		TripId:      req.TripId,
+		Coordinates: req.Coordinates,
+		RecordedAt:  req.RecordedAt,
+	}
+
+	for _, tt := range unaryCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.add.EXPECT().Execute(gomock.Any(), input).Return(saved, tt.err)
+
+			got, err := f.client.AddPosition(f.ctx, req)
+
+			tt.check(t, got, err, want)
+		})
+	}
+}
+
+func TestListPositions(t *testing.T) {
+	id := uuid.New()
+	first := time.Date(2026, 12, 6, 9, 1, 0, 0, time.UTC)
+	second := first.Add(time.Second)
+	positions := []trip.Position{
+		{ID: 1, TripID: id, Coordinates: trip.Coordinates{Latitude: 55, Longitude: 37}, RecordedAt: first},
+		{ID: 2, TripID: id, Coordinates: trip.Coordinates{Latitude: 56, Longitude: 38}, RecordedAt: second},
+	}
+
+	req := &tripv1.ListPositionsRequest{TripId: id.String()}
+	want := &tripv1.ListPositionsResponse{
+		Positions: []*tripv1.Position{
+			{
+				Id:          1,
+				TripId:      id.String(),
+				Coordinates: &tripv1.Coordinates{Latitude: 55, Longitude: 37},
+				RecordedAt:  timestamppb.New(first),
+			},
+			{
+				Id:          2,
+				TripId:      id.String(),
+				Coordinates: &tripv1.Coordinates{Latitude: 56, Longitude: 38},
+				RecordedAt:  timestamppb.New(second),
+			},
+		},
+	}
+
+	for _, tt := range unaryCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t)
+			f.list.EXPECT().Execute(gomock.Any(), id).Return(positions, tt.err)
+
+			got, err := f.client.ListPositions(f.ctx, req)
+
+			tt.check(t, got, err, want)
 		})
 	}
 }
 
 func TestTransportValidation(t *testing.T) {
-	f := newFixture(t)
 	id := uuid.New().String()
-	for _, tt := range []struct {
-		name    string
-		method  string
-		request proto.Message
+
+	t.Run("bad UUID", func(t *testing.T) {
+		f := newFixture(t)
+
+		_, err := f.client.GetTrip(f.ctx, &tripv1.GetTripRequest{TripId: "not-a-uuid"})
+
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	})
+
+	t.Run("missing finish ID", func(t *testing.T) {
+		f := newFixture(t)
+
+		_, err := f.client.FinishTrip(f.ctx, &tripv1.FinishTripRequest{})
+
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	})
+
+	t.Run("missing endpoint", func(t *testing.T) {
+		f := newFixture(t)
+		req := &tripv1.CreateTripRequest{
+			UserId:     id,
+			DriverId:   id,
+			StartPoint: &tripv1.Coordinates{},
+		}
+
+		_, err := f.client.CreateTrip(f.ctx, req)
+
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	})
+
+	t.Run("missing coordinates", func(t *testing.T) {
+		f := newFixture(t)
+
+		_, err := f.client.AddPosition(f.ctx, &tripv1.AddPositionRequest{TripId: id})
+
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	})
+
+	t.Run("bad timestamp", func(t *testing.T) {
+		f := newFixture(t)
+		req := &tripv1.AddPositionRequest{
+			TripId:      id,
+			Coordinates: &tripv1.Coordinates{},
+			RecordedAt:  &timestamppb.Timestamp{Nanos: -1},
+		}
+
+		_, err := f.client.AddPosition(f.ctx, req)
+
+		assert.Equal(t, codes.InvalidArgument, status.Code(err))
+	})
+}
+
+func TestListPositionsRejectsFilters(t *testing.T) {
+	id := uuid.New().String()
+
+	tests := []struct {
+		name string
+		req  *tripv1.ListPositionsRequest
 	}{
-		{"bad UUID", tripv1.TripService_GetTrip_FullMethodName, &tripv1.GetTripRequest{TripId: "not-a-uuid"}},
-		{"missing finish ID", tripv1.TripService_FinishTrip_FullMethodName, &tripv1.FinishTripRequest{}},
-		{"missing endpoint", tripv1.TripService_CreateTrip_FullMethodName, &tripv1.CreateTripRequest{
-			UserId: id, DriverId: id, StartPoint: &tripv1.Coordinates{},
-		}},
-		{"missing coordinates", tripv1.TripService_AddPosition_FullMethodName, &tripv1.AddPositionRequest{TripId: id}},
-		{"bad timestamp", tripv1.TripService_AddPosition_FullMethodName, &tripv1.AddPositionRequest{
-			TripId: id, Coordinates: &tripv1.Coordinates{}, RecordedAt: &timestamppb.Timestamp{Nanos: -1},
-		}},
-		{"from", tripv1.TripService_ListPositions_FullMethodName, &tripv1.ListPositionsRequest{TripId: id, From: &timestamppb.Timestamp{}}},
-		{"to", tripv1.TripService_ListPositions_FullMethodName, &tripv1.ListPositionsRequest{TripId: id, To: &timestamppb.Timestamp{}}},
-		{"limit", tripv1.TripService_ListPositions_FullMethodName, &tripv1.ListPositionsRequest{TripId: id, Limit: 1}},
-	} {
+		{"from", &tripv1.ListPositionsRequest{TripId: id, From: &timestamppb.Timestamp{}}},
+		{"to", &tripv1.ListPositionsRequest{TripId: id, To: &timestamppb.Timestamp{}}},
+		{"limit", &tripv1.ListPositionsRequest{TripId: id, Limit: 1}},
+	}
+
+	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := f.conn.Invoke(f.ctx, tt.method, tt.request, &emptypb.Empty{})
-			if status.Code(err) != codes.InvalidArgument {
-				t.Fatalf("status = %v, want INVALID_ARGUMENT", err)
-			}
+			f := newFixture(t)
+
+			_, err := f.client.ListPositions(f.ctx, tt.req)
+
+			assert.Equal(t, codes.InvalidArgument, status.Code(err))
 		})
 	}
 }
@@ -241,12 +317,14 @@ func TestTransportValidation(t *testing.T) {
 func TestAddPositionLetsUsecaseValidateMissingTime(t *testing.T) {
 	f := newFixture(t)
 	id := uuid.New()
-	f.add.EXPECT().Execute(gomock.Any(), model.CreatePositionInput{TripID: id}).
-		Return(trip.Position{}, &trip.ValidationError{Field: "recorded_at", Reason: "must be set"})
-	_, err := tripv1.NewTripServiceClient(f.conn).AddPosition(f.ctx, &tripv1.AddPositionRequest{
-		TripId: id.String(), Coordinates: &tripv1.Coordinates{},
+	input := model.CreatePositionInput{TripID: id}
+	validation := &trip.ValidationError{Field: "recorded_at", Reason: "must be set"}
+	f.add.EXPECT().Execute(gomock.Any(), input).Return(trip.Position{}, validation)
+
+	_, err := f.client.AddPosition(f.ctx, &tripv1.AddPositionRequest{
+		TripId:      id.String(),
+		Coordinates: &tripv1.Coordinates{},
 	})
-	if status.Code(err) != codes.InvalidArgument {
-		t.Fatalf("status = %v, want INVALID_ARGUMENT", err)
-	}
+
+	assert.Equal(t, codes.InvalidArgument, status.Code(err))
 }

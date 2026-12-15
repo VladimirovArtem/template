@@ -20,16 +20,21 @@ func RegisterConsumerLag(provider metric.MeterProvider, client *kgo.Client, grou
 		metric.WithInt64Callback(func(ctx context.Context, observer metric.Int64Observer) error {
 			ctx, cancel := context.WithTimeout(ctx, timeout)
 			defer cancel()
+
 			lag, err := readConsumerLag(ctx, admin, group, topic)
 			if err != nil {
 				attrs := append(logging.ErrorAttrs(err), slog.String("group", group), slog.String("topic", topic))
 				logger.LogAttrs(ctx, slog.LevelWarn, "skip Kafka consumer lag measurement", attrs...)
+
 				return nil
 			}
+
 			observer.Observe(lag)
+
 			return nil
 		}),
 	)
+
 	return err
 }
 
@@ -38,6 +43,7 @@ func readConsumerLag(ctx context.Context, admin *kadm.Client, group, topic strin
 	if err != nil {
 		return 0, err
 	}
+
 	current, ok := groups[group]
 	if !ok {
 		return 0, errors.New("group missing from Kafka lag response")
@@ -45,11 +51,14 @@ func readConsumerLag(ctx context.Context, admin *kadm.Client, group, topic strin
 	if err := current.Error(); err != nil {
 		return 0, err
 	}
+
 	partitions := current.Lag[topic]
 	if len(partitions) == 0 {
 		return 0, errors.New("topic offsets missing from Kafka lag response")
 	}
+
 	var total int64
+
 	for _, partition := range partitions {
 		if partition.Err != nil {
 			return 0, fmt.Errorf("read Kafka partition offsets: %w", partition.Err)
@@ -59,5 +68,6 @@ func readConsumerLag(ctx context.Context, admin *kadm.Client, group, topic strin
 		}
 		total += partition.Lag
 	}
+
 	return total, nil
 }

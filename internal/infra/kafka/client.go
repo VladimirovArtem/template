@@ -8,19 +8,26 @@ import (
 	"github.com/VladimirovArtem/template/internal/logging"
 )
 
+const (
+	defaultBatchMaxBytes = 1_000_012
+	dlqBatchMaxBytes     = 2 << 20
+)
+
 func NewClient(brokers []string, group, commandsTopic, dlqTopic string) (*kgo.Client, error) {
 	resumeRevoked := func(_ context.Context, client *kgo.Client, partitions map[string][]int32) {
 		client.ResumeFetchPartitions(partitions)
 	}
+
 	return kgo.NewClient(
 		kgo.SeedBrokers(brokers...),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.AllowIdempotentProduceCancellation(),
 		kgo.ProducerBatchMaxBytesFn(func(topic string) int32 {
 			if topic == dlqTopic {
-				return 2 << 20 // Allow additional DLQ headers before compression.
+				return dlqBatchMaxBytes
 			}
-			return 1_000_012 // franz-go's default cap for other topics.
+
+			return defaultBatchMaxBytes
 		}),
 		kgo.ConsumerGroup(group),
 		kgo.ConsumeTopics(commandsTopic),
@@ -39,6 +46,7 @@ func LeaveGroup(ctx context.Context, leave func(context.Context) error) (err err
 			err = logging.ErrPanic
 		}
 	}()
+
 	return leave(ctx)
 }
 
@@ -49,6 +57,7 @@ func Produce(ctx context.Context, client recordProducer, record *kgo.Record) err
 	// A delivery callback can arrive after the caller's deadline.
 	result := make(chan error, 1)
 	client.Produce(ctx, record, func(_ *kgo.Record, err error) { result <- err })
+
 	select {
 	case err := <-result:
 		return err

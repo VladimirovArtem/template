@@ -69,12 +69,14 @@ func (h *Handler) Handle(req *tripv1.WatchTripPositionsRequest, stream tripv1.Tr
 	if sub.Err() == positionstream.ErrOverflow {
 		return positionstream.ErrOverflow
 	}
+
 	return err
 }
 
 func drainPositions(ctx context.Context, sent <-chan error) error {
 	timer := time.NewTimer(finishDrainTimeout)
 	defer timer.Stop()
+
 	select {
 	case err := <-sent:
 		return err
@@ -92,6 +94,7 @@ func sendPositions(stream tripv1.TripService_WatchTripPositionsServer, sub *posi
 		}
 	}()
 	ctx := stream.Context()
+
 	for {
 		select {
 		case <-ctx.Done():

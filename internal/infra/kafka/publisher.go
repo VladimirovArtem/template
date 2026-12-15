@@ -41,6 +41,7 @@ func NewPublisher(client recordProducer, topic string, timeout time.Duration, lo
 	if topic == "" || timeout <= 0 {
 		return nil, errors.New("publisher requires a topic and a positive timeout")
 	}
+
 	const scope = "tripgo/kafka"
 	meter := meters.Meter(scope)
 	duration, err := meter.Float64Histogram("messaging.publish.duration", metric.WithUnit("s"),
@@ -52,6 +53,7 @@ func NewPublisher(client recordProducer, topic string, timeout time.Duration, lo
 	if err != nil {
 		return nil, fmt.Errorf("create published events counter: %w", err)
 	}
+
 	return &Publisher{
 		client: client, topic: topic, timeout: timeout, logger: logger,
 		tracer: traces.Tracer(scope), duration: duration, published: published,
@@ -114,11 +116,13 @@ func (p *Publisher) publish(ctx context.Context, eventID string, completed trip.
 	propagator := propagation.TraceContext{}
 	carrier := propagation.MapCarrier{}
 	propagator.Inject(ctx, carrier)
+
 	for _, key := range propagator.Fields() {
 		if value := carrier.Get(key); value != "" {
 			headers = append(headers, kgo.RecordHeader{Key: key, Value: []byte(value)})
 		}
 	}
+
 	return Produce(ctx, p.client, &kgo.Record{
 		Topic: p.topic, Key: []byte(completed.ID.String()), Value: body, Headers: headers,
 	})

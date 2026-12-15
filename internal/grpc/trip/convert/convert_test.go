@@ -1,11 +1,13 @@
 package convert_test
 
 import (
-	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/types/known/timestamppb"
 
 	"github.com/VladimirovArtem/template/internal/domain/trip"
@@ -15,7 +17,8 @@ import (
 
 func TestTimeFromProto(t *testing.T) {
 	regular := time.Date(2026, 12, 6, 12, 0, 0, 123, time.FixedZone("MSK", 3*60*60))
-	for _, tt := range []struct {
+
+	tests := []struct {
 		name  string
 		stamp *timestamppb.Timestamp
 		want  time.Time
@@ -24,44 +27,84 @@ func TestTimeFromProto(t *testing.T) {
 		{"zero Go time", timestamppb.New(time.Time{}), time.Time{}},
 		{"epoch", &timestamppb.Timestamp{}, time.Unix(0, 0)},
 		{"nanoseconds and timezone", timestamppb.New(regular), regular},
-	} {
+	}
+
+	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			got, err := convert.RecordedAtFromProto(tt.stamp)
-			if err != nil || !got.Equal(tt.want) || got.Location() != time.UTC {
-				t.Fatalf("time = %v, error = %v, want %v in UTC", got, err, tt.want)
-			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want.UTC(), got)
+			assert.Same(t, time.UTC, got.Location())
 		})
 	}
 }
 
 func TestTimeToProto(t *testing.T) {
-	epoch, zero := time.Unix(0, 0), time.Time{}
+	zero := time.Time{}
 	got := convert.TripToProto(trip.Trip{LastPositionAt: &zero})
-	if got.GetStartedAt() != nil || got.GetFinishedAt() != nil || got.GetLastPositionAt() != nil {
-		t.Fatalf("absent or zero times should be unset: %v", got)
-	}
-	if got.GetStatus() != tripv1.TripStatus_TRIP_STATUS_UNSPECIFIED {
-		t.Fatalf("empty status = %v", got.GetStatus())
-	}
-	if got := convert.PositionToProto(trip.Position{}).GetRecordedAt(); got != nil {
-		t.Fatalf("zero position time = %v", got)
-	}
-	gotEpoch := convert.PositionToProto(trip.Position{RecordedAt: epoch}).GetRecordedAt()
-	if gotEpoch == nil || !gotEpoch.AsTime().Equal(epoch) {
-		t.Fatalf("epoch timestamp = %v", gotEpoch)
-	}
+
+	assert.Nil(t, got.GetStartedAt())
+	assert.Nil(t, got.GetFinishedAt())
+	assert.Nil(t, got.GetLastPositionAt())
+	assert.Equal(t, tripv1.TripStatus_TRIP_STATUS_UNSPECIFIED, got.GetStatus())
+	assert.Nil(t, convert.PositionToProto(trip.Position{}).GetRecordedAt())
+
+	epoch := time.Unix(0, 0).UTC()
+	stamp := convert.PositionToProto(trip.Position{RecordedAt: epoch}).GetRecordedAt()
+
+	require.NotNil(t, stamp)
+	assert.Equal(t, epoch, stamp.AsTime())
 }
 
 func TestParseUUID(t *testing.T) {
-	id := uuid.New()
-	for _, input := range []string{"", id.URN(), "11111111111141118111111111111111", "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"} {
-		if _, err := convert.ParseUUID(input, "trip_id"); !errors.Is(err, trip.ErrInvalidInput) {
-			t.Errorf("ParseUUID(%q) error = %v, want validation error", input, err)
-		}
+	id := uuid.MustParse("ae7d1027-acd3-4427-83fe-ba12ebba14f4")
+
+	tests := []struct {
+		name  string
+		value string
+		want  uuid.UUID
+	}{
+		{"lowercase", id.String(), id},
+		{"uppercase", strings.ToUpper(id.String()), id},
+		{"zero UUID", uuid.Nil.String(), uuid.Nil},
 	}
-	for _, want := range []uuid.UUID{id, uuid.Nil} {
-		if got, err := convert.ParseUUID(want.String(), "trip_id"); got != want || err != nil {
-			t.Errorf("ParseUUID(%q) = %s, %v", want, got, err)
-		}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := convert.ParseUUID(tt.value, "trip_id")
+
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
+func TestParseUUIDRejectsInvalidFormat(t *testing.T) {
+	id := uuid.New()
+
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{"empty", ""},
+		{"URN", id.URN()},
+		{"braces", "{" + id.String() + "}"},
+		{"no hyphens", strings.ReplaceAll(id.String(), "-", "")},
+		{"invalid digit", "xe7d1027-acd3-4427-83fe-ba12ebba14f4"},
+		{"wrong grouping", "1234567-89ab-cdef-0123-456789abcdef0"},
+		{"trailing newline", id.String() + "\n"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := convert.ParseUUID(tt.value, "trip_id")
+
+			require.ErrorIs(t, err, trip.ErrInvalidInput)
+
+			var invalid *trip.ValidationError
+			require.ErrorAs(t, err, &invalid)
+			assert.Equal(t, "trip_id", invalid.Field)
+		})
 	}
 }

@@ -42,6 +42,7 @@ func (c *Consumer) sendDLQ(ctx context.Context, record *kgo.Record, reason, deta
 	if !errors.Is(err, kerr.MessageTooLarge) {
 		return err
 	}
+
 	return c.sendDLQFragments(ctx, record, metadata)
 }
 
@@ -57,6 +58,7 @@ func (c *Consumer) sendDLQFragments(ctx context.Context, record *kgo.Record, met
 	}
 	key := []byte(fmt.Sprintf("%s/%d/%d", record.Topic, record.Partition, record.Offset))
 	count := []byte(strconv.Itoa((len(payload)-1)/dlqFragmentSize + 1))
+
 	index := 0
 	for part := range slices.Chunk(payload, dlqFragmentSize) {
 		headers := slices.Concat(metadata, []kgo.RecordHeader{
@@ -69,11 +71,13 @@ func (c *Consumer) sendDLQFragments(ctx context.Context, record *kgo.Record, met
 		}
 		index++
 	}
+
 	return nil
 }
 
 func (c *Consumer) publishDLQRecord(ctx context.Context, record *kgo.Record) error {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
+
 	return kafka.Produce(ctx, c.client, record)
 }

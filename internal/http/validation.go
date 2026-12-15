@@ -9,23 +9,23 @@ import (
 
 	"github.com/VladimirovArtem/template/api"
 	"github.com/VladimirovArtem/template/internal/http/response"
+	"github.com/VladimirovArtem/template/internal/validation"
 )
 
-const (
-	maxBodyBytes = 1 << 20
-	uuidPattern  = `^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`
-)
+const maxBodyBytes = 1 << 20
 
 func requestValidator(writer *response.Writer) (api.MiddlewareFunc, error) {
 	spec, err := api.GetSpec()
 	if err != nil {
 		return nil, err
 	}
+
 	spec.Servers = nil
-	spec.Components.Schemas["TripData"].Value.Properties["user_id"].Value.Pattern = uuidPattern
-	spec.Components.Schemas["TripData"].Value.Properties["driver_id"].Value.Pattern = uuidPattern
-	spec.Components.Parameters["TripId"].Value.Schema.Value.Pattern = uuidPattern
-	spec.Components.Parameters["IdempotencyKey"].Value.Schema.Value.Pattern = uuidPattern
+	spec.Components.Schemas["TripData"].Value.Properties["user_id"].Value.Pattern = validation.UUIDPattern
+	spec.Components.Schemas["TripData"].Value.Properties["driver_id"].Value.Pattern = validation.UUIDPattern
+	spec.Components.Parameters["TripId"].Value.Schema.Value.Pattern = validation.UUIDPattern
+	spec.Components.Parameters["IdempotencyKey"].Value.Schema.Value.Pattern = validation.UUIDPattern
+
 	router, err := legacy.NewRouter(spec)
 	if err != nil {
 		return nil, err

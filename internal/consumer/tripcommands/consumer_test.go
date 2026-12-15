@@ -61,6 +61,7 @@ func newFixture(t *testing.T) fixture {
 		t.Fatal(err)
 	}
 	f.consumer = consumer
+
 	return f
 }
 
@@ -69,11 +70,13 @@ func recordBatch(records ...*kgo.Record) kgo.Fetches {
 	for _, record := range records {
 		partitions = append(partitions, kgo.FetchPartition{Partition: record.Partition, Records: []*kgo.Record{record}})
 	}
+
 	return kgo.Fetches{{Topics: []kgo.FetchTopic{{Topic: commandsTopic, Partitions: partitions}}}}
 }
 
 func commandRecord(t *testing.T, id uuid.UUID, input model.CreateTripInput, partition int32, offset int64) *kgo.Record {
 	t.Helper()
+
 	return &kgo.Record{
 		Topic: commandsTopic, Partition: partition, Offset: offset,
 		Key: []byte(input.DriverID.String()), Value: encodeCommand(t, commandBody(id, input)),
@@ -82,6 +85,7 @@ func commandRecord(t *testing.T, id uuid.UUID, input model.CreateTripInput, part
 
 func TestMalformedCommandGoesToDLQBeforeNextOffset(t *testing.T) {
 	f := newFixture(t)
+
 	const parentID, traceID = "00f067aa0ba902b7", "4bf92f3577b34da6a3ce929d0e0e4736"
 	id := uuid.New()
 	input := model.CreateTripInput{UserID: uuid.New(), DriverID: uuid.New(), Price: 100}
@@ -140,6 +144,7 @@ func TestCommandPanicUsesDLQ(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			f := newFixture(t)
+
 			const panicDetails = "private command panic value"
 			id, nextID := uuid.New(), uuid.New()
 			input := model.CreateTripInput{UserID: uuid.New(), DriverID: uuid.New()}
@@ -148,6 +153,7 @@ func TestCommandPanicUsesDLQ(t *testing.T) {
 			dlq := f.client.EXPECT().Produce(gomock.Any(), gomock.Any(), gomock.Any()).
 				Do(func(_ context.Context, dlq *kgo.Record, ack func(*kgo.Record, error)) {
 					checkDLQ(t, dlq, failed, "processing_error")
+
 					for _, header := range dlq.Headers {
 						if bytes.Contains(header.Value, []byte(panicDetails)) {
 							t.Error("panic value leaked into DLQ headers")
@@ -197,6 +203,7 @@ func TestPollingPanicStopsConsumer(t *testing.T) {
 	f := newFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+
 	const panicDetails = "private polling panic value"
 	id := uuid.New()
 	input := model.CreateTripInput{UserID: uuid.New(), DriverID: uuid.New()}
@@ -215,11 +222,13 @@ func TestPollingPanicStopsConsumer(t *testing.T) {
 				t.Error("leaving the consumer group has no timeout")
 			}
 			close(left)
+
 			return nil
 		}),
 	)
 	stop := f.consumer.Start(ctx)
 	defer stop(ctx)
+
 	select {
 	case <-left:
 	case <-ctx.Done():
@@ -235,6 +244,7 @@ func TestKafkaCleanupPanicAfterPollingPanic(t *testing.T) {
 	f := newFixture(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+
 	const privateFault = "private simulated Kafka failure"
 	leaving := make(chan struct{})
 	gomock.InOrder(
@@ -248,6 +258,7 @@ func TestKafkaCleanupPanicAfterPollingPanic(t *testing.T) {
 	)
 	stop := f.consumer.Start(ctx)
 	defer stop(ctx)
+
 	select {
 	case <-leaving:
 	case <-ctx.Done():
@@ -267,6 +278,7 @@ func TestDLQFragmentsRequireEveryAcknowledgment(t *testing.T) {
 	}{{name: "all confirmed"}, {name: "last rejected", ack: kerr.NotEnoughReplicas}} {
 		t.Run(tt.name, func(t *testing.T) {
 			f := newFixture(t)
+
 			const repeatedHeader = "test-tag"
 			original := &kgo.Record{
 				Topic: commandsTopic, Partition: 2, Offset: 18,
@@ -278,13 +290,16 @@ func TestDLQFragmentsRequireEveryAcknowledgment(t *testing.T) {
 					checkDLQ(t, dlq, original, "invalid_command")
 					ack(dlq, kerr.MessageTooLarge)
 				})
+
 			var payload bytes.Buffer
+
 			for index := range 2 {
 				call = f.client.EXPECT().Produce(gomock.Any(), gomock.Any(), gomock.Any()).After(call).Do(
 					func(_ context.Context, dlq *kgo.Record, ack func(*kgo.Record, error)) {
 						if dlq.Topic != dlqTopic || string(dlq.Key) != commandsTopic+"/2/18" || len(dlq.Value) > dlqFragmentSize {
 							t.Errorf("unexpected DLQ fragment destination or size at index %d", index)
 						}
+
 						info := map[string]string{}
 						for _, header := range dlq.Headers {
 							info[header.Key] = string(header.Value)
@@ -306,6 +321,7 @@ func TestDLQFragmentsRequireEveryAcknowledgment(t *testing.T) {
 			if err := f.consumer.consume(t.Context(), original); !errors.Is(err, tt.ack) {
 				t.Fatalf("consume error = %v, want %v", err, tt.ack)
 			}
+
 			var restored dlqOriginal
 			if err := json.Unmarshal(payload.Bytes(), &restored); err != nil {
 				t.Fatal(err)
@@ -313,6 +329,7 @@ func TestDLQFragmentsRequireEveryAcknowledgment(t *testing.T) {
 			if !bytes.Equal(restored.Key, original.Key) || !bytes.Equal(restored.Value, original.Value) || len(restored.Headers) != len(original.Headers) {
 				t.Fatal("fragments did not preserve the original key, body and headers")
 			}
+
 			for i, header := range original.Headers {
 				if string(restored.Headers[i].Key) != header.Key || !bytes.Equal(restored.Headers[i].Value, header.Value) {
 					t.Errorf("fragment archive changed header %d", i)
@@ -329,6 +346,7 @@ func checkDLQ(t *testing.T, dlq, original *kgo.Record, reason string) {
 		t.Errorf("DLQ copy = %+v, original = %+v", dlq, original)
 		return
 	}
+
 	info := map[string]string{}
 	for _, header := range dlq.Headers[len(original.Headers):] {
 		info[header.Key] = string(header.Value)
@@ -346,6 +364,7 @@ func checkDLQ(t *testing.T, dlq, original *kgo.Record, reason string) {
 
 func checkResults(t *testing.T, reader *sdkmetric.ManualReader, want map[string]int64) {
 	t.Helper()
+
 	var data metricdata.ResourceMetrics
 	if err := reader.Collect(t.Context(), &data); err != nil {
 		t.Fatal(err)
@@ -355,6 +374,7 @@ func checkResults(t *testing.T, reader *sdkmetric.ManualReader, want map[string]
 	}
 	item := data.ScopeMetrics[0].Metrics[0]
 	points := item.Data.(metricdata.Sum[int64]).DataPoints
+
 	got := make(map[string]int64, len(points))
 	for _, point := range points {
 		result, _ := point.Attributes.Value("result")
@@ -408,6 +428,7 @@ func TestBatchRetriesOnlyPartitionWithUnconfirmedOffset(t *testing.T) {
 				if test.panics {
 					panic("broker operation panicked")
 				}
+
 				return errors.New("broker refused operation")
 			}
 			if test.dlq {
@@ -444,6 +465,7 @@ func TestBatchRetriesOnlyPartitionWithUnconfirmedOffset(t *testing.T) {
 				t.Fatalf("retry schedule = %v, want only %v", retryAt, key)
 			}
 			retryAt[key] = time.Now().Add(-time.Second)
+
 			var replay *gomock.Call
 			if test.dlq {
 				replay = f.client.EXPECT().Produce(gomock.Any(), gomock.Any(), gomock.Any()).
@@ -485,6 +507,7 @@ func TestShutdownDrainsOnlyActiveCommand(t *testing.T) {
 	f.client.EXPECT().PollRecords(gomock.Any(), maxPollRecords).Return(recordBatch(active, next))
 	f.creator.EXPECT().Execute(gomock.Any(), id, input).DoAndReturn(func(ctx context.Context, _ uuid.UUID, _ model.CreateTripInput) (bool, error) {
 		entered <- ctx
+
 		select {
 		case <-release:
 			return false, ctx.Err()
@@ -495,6 +518,7 @@ func TestShutdownDrainsOnlyActiveCommand(t *testing.T) {
 	f.client.EXPECT().CommitRecords(gomock.Any(), active).Return(nil)
 	f.client.EXPECT().AllowRebalance()
 	stop := f.consumer.Start(pollCtx)
+
 	var workCtx context.Context
 	select {
 	case workCtx = <-entered:

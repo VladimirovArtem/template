@@ -52,12 +52,14 @@ func newPublisher(t *testing.T, client *MockrecordProducer, timeout time.Duratio
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	return publisher, logs, reader, recorder
 }
 
 func completedTrip() trip.Trip {
 	started := time.Date(2026, 12, 6, 12, 0, 0, 123456000, time.FixedZone("MSK", 3*60*60))
 	finished := started.Add(time.Hour)
+
 	return trip.Trip{
 		ID: uuid.New(), UserID: uuid.New(), DriverID: uuid.New(), Price: 9007199254740993,
 		StartedAt: started, FinishedAt: &finished, Status: trip.StatusCompleted,
@@ -80,6 +82,7 @@ func TestPublishCompleted(t *testing.T) {
 				"tracestate":   "vendor=lab",
 			})
 			completed := completedTrip()
+
 			var sent *kgo.Record
 			client.EXPECT().Produce(gomock.Any(), gomock.Any(), gomock.Any()).
 				Do(func(_ context.Context, record *kgo.Record, resolve func(*kgo.Record, error)) {
@@ -114,6 +117,7 @@ func checkCompletedRecord(t *testing.T, record *kgo.Record, completed trip.Trip,
 	}
 	decoder := json.NewDecoder(bytes.NewReader(record.Value))
 	decoder.UseNumber()
+
 	var fields map[string]any
 	if err := decoder.Decode(&fields); err != nil {
 		t.Fatal(err)
@@ -133,6 +137,7 @@ func checkCompletedRecord(t *testing.T, record *kgo.Record, completed trip.Trip,
 	if err != nil || !strings.HasSuffix(wireTime, "Z") || at.Before(before) || at.After(time.Now()) {
 		t.Fatalf("event occurrence time = %q", wireTime)
 	}
+
 	carrier := propagation.MapCarrier{}
 	for _, header := range record.Headers {
 		carrier.Set(header.Key, string(header.Value))
@@ -141,6 +146,7 @@ func checkCompletedRecord(t *testing.T, record *kgo.Record, completed trip.Trip,
 		carrier.Get("event_id") != id || carrier.Get("content-type") != "application/json" || carrier.Get("tracestate") != "vendor=lab" {
 		t.Fatalf("record headers = %v", carrier)
 	}
+
 	return trace.SpanContextFromContext(propagation.TraceContext{}.Extract(t.Context(), carrier))
 }
 
@@ -151,6 +157,7 @@ func checkPublishSpan(t *testing.T, span sdktrace.ReadOnlySpan, parent, wire tra
 		wire.SpanID() != span.SpanContext().SpanID() || (span.Status().Code == codes.Error) != failed {
 		t.Fatalf("publish span = %v, wire context = %v", span, wire)
 	}
+
 	for _, attr := range span.Attributes() {
 		if string(attr.Key) == destinationName && attr.Value.AsString() == topic {
 			return
@@ -162,8 +169,11 @@ func checkPublishSpan(t *testing.T, span sdktrace.ReadOnlySpan, parent, wire tra
 func TestPublishWaitsForAckWithinDeadline(t *testing.T) {
 	client := NewMockrecordProducer(gomock.NewController(t))
 	publisher, logs, reader, _ := newPublisher(t, client, 25*time.Millisecond)
-	var wireCtx context.Context
-	var completion func(*kgo.Record, error)
+
+	var (
+		wireCtx    context.Context
+		completion func(*kgo.Record, error)
+	)
 	client.EXPECT().Produce(gomock.Any(), gomock.Any(), gomock.Any()).
 		Do(func(ctx context.Context, _ *kgo.Record, resolve func(*kgo.Record, error)) {
 			wireCtx, completion = ctx, resolve
@@ -180,6 +190,7 @@ func TestPublishWaitsForAckWithinDeadline(t *testing.T) {
 	}()
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
+
 	select {
 	case <-lateAck:
 	case <-ctx.Done():
@@ -189,6 +200,7 @@ func TestPublishWaitsForAckWithinDeadline(t *testing.T) {
 
 func checkPublishMetrics(t *testing.T, reader *sdkmetric.ManualReader, result string) {
 	t.Helper()
+
 	var output metricdata.ResourceMetrics
 	if err := reader.Collect(t.Context(), &output); err != nil {
 		t.Fatal(err)
@@ -196,6 +208,7 @@ func checkPublishMetrics(t *testing.T, reader *sdkmetric.ManualReader, result st
 	if len(output.ScopeMetrics) != 1 || len(output.ScopeMetrics[0].Metrics) != 2 {
 		t.Fatalf("unexpected publish metrics: %v", output.ScopeMetrics)
 	}
+
 	for _, item := range output.ScopeMetrics[0].Metrics {
 		switch item.Name {
 		case "messaging.publish.duration":

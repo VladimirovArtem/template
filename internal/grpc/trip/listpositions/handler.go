@@ -22,16 +22,20 @@ func (h *Handler) Handle(ctx context.Context, req *tripv1.ListPositionsRequest) 
 	if err != nil {
 		return nil, err
 	}
+
 	if req.GetFrom() != nil || req.GetTo() != nil || req.GetLimit() != 0 {
 		return nil, &trip.ValidationError{Field: "from/to/limit", Reason: "only the full route is supported"}
 	}
+
 	positions, err := h.usecase.Execute(ctx, id)
 	if err != nil {
 		return nil, err
 	}
+
 	result := &tripv1.ListPositionsResponse{Positions: make([]*tripv1.Position, 0, len(positions))}
 	for _, position := range positions {
 		result.Positions = append(result.Positions, convert.PositionToProto(position))
 	}
+
 	return result, nil
 }

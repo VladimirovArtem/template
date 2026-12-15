@@ -31,6 +31,7 @@ func New(ctx context.Context, service tripv1.TripServiceServer, logger *slog.Log
 	healthServer.SetServingStatus(tripv1.TripService_ServiceDesc.ServiceName, healthv1.HealthCheckResponse_SERVING)
 	healthv1.RegisterHealthServer(server, healthServer)
 	reflection.Register(server)
+
 	return server, func() {
 		healthServer.Shutdown()
 		cancelControlStreams()

@@ -20,6 +20,7 @@ import (
 func (c *Consumer) consume(ctx context.Context, record *kgo.Record) (err error) {
 	propagator := propagation.TraceContext{}
 	carrier := propagation.MapCarrier{}
+
 	for _, header := range record.Headers {
 		if header.Key == "traceparent" || header.Key == "tracestate" {
 			carrier.Set(header.Key, string(header.Value))
@@ -31,6 +32,7 @@ func (c *Consumer) consume(ctx context.Context, record *kgo.Record) (err error) 
 	defer func() {
 		if recover() != nil {
 			err = logging.ErrPanic
+
 			const message = "trip command processing panicked"
 			span.SetStatus(codes.Error, message)
 			span.RecordError(logging.SafeError{Cause: err})
@@ -42,6 +44,7 @@ func (c *Consumer) consume(ctx context.Context, record *kgo.Record) (err error) 
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+
 	var reason, operation string
 	if commandErr != nil {
 		var detail string
@@ -71,6 +74,7 @@ func (c *Consumer) consume(ctx context.Context, record *kgo.Record) (err error) 
 		}
 		c.logger.LogAttrs(ctx, slog.LevelError, message, attrs...)
 	}
+
 	return err
 }
 
@@ -96,12 +100,14 @@ func (c *Consumer) execute(ctx context.Context, data []byte) (result string, err
 	if duplicate {
 		return "duplicate", nil
 	}
+
 	return "ok", nil
 }
 
 func (c *Consumer) commit(ctx context.Context, record *kgo.Record) error {
 	ctx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
+
 	return c.client.CommitRecords(ctx, record)
 }
 

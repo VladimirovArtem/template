@@ -21,9 +21,11 @@ func (h *Handler) Handle(ctx context.Context, req *tripv1.GetTripRequest) (*trip
 	if err != nil {
 		return nil, err
 	}
+
 	found, err := h.usecase.Execute(ctx, id)
 	if err != nil {
 		return nil, err
 	}
+
 	return convert.TripToProto(found), nil
 }

@@ -8,22 +8,23 @@ import (
 
 	"github.com/VladimirovArtem/template/internal/domain/trip"
 	tripv1 "github.com/VladimirovArtem/template/internal/generated/trip/v1"
+	"github.com/VladimirovArtem/template/internal/validation"
 )
 
 func ParseUUID(value, field string) (uuid.UUID, error) {
-	if len(value) == 36 {
-		id, err := uuid.Parse(value)
-		if err == nil {
-			return id, nil
-		}
+	id, ok := validation.ParseUUID(value)
+	if !ok {
+		return uuid.Nil, &trip.ValidationError{Field: field, Reason: "must be a UUID in hyphenated form"}
 	}
-	return uuid.Nil, &trip.ValidationError{Field: field, Reason: "must be a UUID in hyphenated form"}
+
+	return id, nil
 }
 
 func CoordinatesFromProto(point *tripv1.Coordinates, field string) (trip.Coordinates, error) {
 	if point == nil {
 		return trip.Coordinates{}, &trip.ValidationError{Field: field, Reason: "must be set"}
 	}
+
 	return trip.Coordinates{Latitude: point.GetLatitude(), Longitude: point.GetLongitude()}, nil
 }
 
@@ -34,6 +35,7 @@ func RecordedAtFromProto(stamp *timestamppb.Timestamp) (time.Time, error) {
 	if err := stamp.CheckValid(); err != nil {
 		return time.Time{}, &trip.ValidationError{Field: "recorded_at", Reason: "must be a valid Timestamp"}
 	}
+
 	return stamp.AsTime(), nil
 }
 
@@ -80,6 +82,7 @@ func timeToProto(at time.Time) *timestamppb.Timestamp {
 	if at.IsZero() {
 		return nil
 	}
+
 	return timestamppb.New(at)
 }
 
@@ -87,5 +90,6 @@ func optionalTimeToProto(at *time.Time) *timestamppb.Timestamp {
 	if at == nil {
 		return nil
 	}
+
 	return timeToProto(*at)
 }

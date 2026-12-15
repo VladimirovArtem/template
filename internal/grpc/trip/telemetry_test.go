@@ -27,8 +27,11 @@ import (
 )
 
 func TestPanicRecoveryAndTelemetry(t *testing.T) {
-	const traceID, parentID = "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"
-	const panicValue = "private panic details"
+	const (
+		traceID, parentID = "4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7"
+		panicValue        = "private panic details"
+	)
+
 	var logs bytes.Buffer
 	logger := slog.New(logging.Handler{Handler: slog.NewJSONHandler(&logs, nil)}).With("service", "trip-service")
 	spans := tracetest.NewSpanRecorder()
@@ -49,12 +52,13 @@ func TestPanicRecoveryAndTelemetry(t *testing.T) {
 			f.get.EXPECT().Execute(gomock.Any(), id).Return(trip.Trip{ID: id}, nil),
 		)
 		ctx := metadata.AppendToOutgoingContext(f.ctx, "traceparent", "00-"+traceID+"-"+parentID+"-01")
-		client := tripv1.NewTripServiceClient(f.conn)
 		req := &tripv1.GetTripRequest{TripId: id.String()}
-		if _, err := client.GetTrip(ctx, req); status.Code(err) != codes.Internal || strings.Contains(err.Error(), panicValue) {
+
+		if _, err := f.client.GetTrip(ctx, req); status.Code(err) != codes.Internal || strings.Contains(err.Error(), panicValue) {
 			t.Fatalf("panic response = %v", err)
 		}
-		if got, err := client.GetTrip(ctx, req); err != nil || got.GetId() != id.String() {
+
+		if got, err := f.client.GetTrip(ctx, req); err != nil || got.GetId() != id.String() {
 			t.Fatalf("next request = %v, %v", got, err)
 		}
 	})
@@ -62,6 +66,7 @@ func TestPanicRecoveryAndTelemetry(t *testing.T) {
 	if len(ended) != 2 || ended[0].Status().Code != otelcodes.Error || ended[1].Status().Code != otelcodes.Unset {
 		t.Fatalf("unexpected spans: %v", ended)
 	}
+
 	for _, span := range ended {
 		if span.SpanKind() != trace.SpanKindServer || span.SpanContext().TraceID().String() != traceID ||
 			span.Parent().SpanID().String() != parentID {
@@ -78,6 +83,7 @@ func checkRequestLogs(t *testing.T, data string, spans []sdktrace.ReadOnlySpan, 
 	if len(lines) != 2 || strings.Contains(data, panicValue) {
 		t.Fatalf("unexpected log output: %s", data)
 	}
+
 	durations := make(map[int64]float64, len(lines))
 	for i, line := range lines {
 		var entry struct {
@@ -106,11 +112,13 @@ func checkRequestLogs(t *testing.T, data string, spans []sdktrace.ReadOnlySpan, 
 		}
 		durations[entry.Code] = entry.DurationMS
 	}
+
 	return durations
 }
 
 func checkDurationMetric(t *testing.T, reader *sdkmetric.ManualReader, durations map[int64]float64) {
 	t.Helper()
+
 	var data metricdata.ResourceMetrics
 	if err := reader.Collect(t.Context(), &data); err != nil {
 		t.Fatal(err)
@@ -123,6 +131,7 @@ func checkDurationMetric(t *testing.T, reader *sdkmetric.ManualReader, durations
 	if !ok || metric.Name != "rpc.server.duration" || metric.Unit != "s" || len(histogram.DataPoints) != len(durations) {
 		t.Fatalf("incorrect RPC histogram: %+v", metric)
 	}
+
 	for _, point := range histogram.DataPoints {
 		method, hasMethod := point.Attributes.Value("rpc.method")
 		code, hasCode := point.Attributes.Value("rpc.grpc.status_code")

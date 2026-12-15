@@ -35,8 +35,19 @@ linters:
     - unparam
     - unused
     - whitespace
+    - wsl_v5
 
   settings:
+    wsl_v5:
+      default: none
+      enable:
+        - decl
+        - for
+        - range
+        - return
+        - select
+        - switch
+
     # Слои: домен ничего не знает про инфраструктуру, usecase не знает про транспорт.
     # Так правило перестаёт быть договорённостью и становится частью сборки.
     depguard:
@@ -98,6 +109,10 @@ linters:
 
   exclusions:
     generated: strict
+    rules:
+      - path-except: '^internal/(grpc|consumer/tripcommands|infra/kafka)/'
+        linters:
+          - wsl_v5
     presets:
       - comments
       - common-false-positives

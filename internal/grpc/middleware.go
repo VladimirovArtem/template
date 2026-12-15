@@ -37,8 +37,10 @@ func (m *middleware) unary(ctx context.Context, req any, info *grpc.UnaryServerI
 	err := m.handle(ctx, info.FullMethod, func(ctx context.Context) error {
 		var err error
 		response, err = handler(ctx, req)
+
 		return err
 	})
+
 	return response, err
 }
 
@@ -53,11 +55,13 @@ func (m *middleware) stream(srv any, stream grpc.ServerStream, info *grpc.Stream
 		defer stop()
 		ctx = controlCtx
 	}
+
 	return m.handle(ctx, info.FullMethod, func(ctx context.Context) error {
 		wrapped := serverStream{ServerStream: stream, ctx: ctx}
 		if reflection {
 			return serveReflection(ctx, func() error { return handler(srv, wrapped) })
 		}
+
 		return handler(srv, wrapped)
 	})
 }
@@ -72,6 +76,7 @@ func serveReflection(ctx context.Context, handler func() error) error {
 		}()
 		result <- handler()
 	}()
+
 	select {
 	case err := <-result:
 		return err
@@ -128,6 +133,7 @@ func (m *middleware) handle(ctx context.Context, fullMethod string, next func(co
 		}
 		m.logger.LogAttrs(ctx, level, "gRPC request handled", attrs...)
 	}()
+
 	return next(ctx)
 }
 
@@ -135,10 +141,12 @@ func extractTraceContext(ctx context.Context) context.Context {
 	propagator := propagation.TraceContext{}
 	md, _ := metadata.FromIncomingContext(ctx)
 	carrier := propagation.MapCarrier{}
+
 	for _, key := range propagator.Fields() {
 		if values := md.Get(key); len(values) != 0 {
 			carrier.Set(key, values[0])
 		}
 	}
+
 	return propagator.Extract(ctx, carrier)
 }

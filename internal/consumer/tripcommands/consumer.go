@@ -40,6 +40,7 @@ func New(client client, creator tripCreator, dlqTopic string, timeout time.Durat
 	if err != nil {
 		return nil, fmt.Errorf("create commands consumed counter: %w", err)
 	}
+
 	return &Consumer{
 		client: client, creator: creator, dlqTopic: dlqTopic, timeout: timeout,
 		logger: logger, tracer: traces.Tracer(scope), consumed: consumed,
@@ -56,10 +57,12 @@ func (c *Consumer) Start(ctx context.Context) func(context.Context) {
 		defer stopPolling()
 		defer abort()
 		defer c.recoverPolling(workCtx)
+
 		retryAt := make(map[partition]time.Time)
 		for pollCtx.Err() == nil && c.poll(pollCtx, workCtx, retryAt) {
 		}
 	}()
+
 	return func(shutdownCtx context.Context) {
 		stopPolling()
 		force := context.AfterFunc(shutdownCtx, abort)
@@ -103,6 +106,7 @@ func (c *Consumer) poll(pollCtx, workCtx context.Context, retryAt map[partition]
 	if fetches.Empty() && errors.Is(fetches.Err0(), context.DeadlineExceeded) {
 		return true
 	}
+
 	for _, failure := range fetches.Errors() {
 		attrs := append(logging.ErrorAttrs(failure.Err), slog.String("topic", failure.Topic), slog.Int("partition", int(failure.Partition)))
 		c.logger.LogAttrs(pollCtx, slog.LevelWarn, "fetch trip commands failed", attrs...)
@@ -113,6 +117,7 @@ func (c *Consumer) poll(pollCtx, workCtx context.Context, retryAt map[partition]
 		batch[key] = append(batch[key], record)
 	})
 	failed := make(chan *kgo.Record, len(batch))
+
 	var workers sync.WaitGroup
 	for _, records := range batch {
 		workers.Go(func() {
@@ -132,12 +137,14 @@ func (c *Consumer) poll(pollCtx, workCtx context.Context, retryAt map[partition]
 	if pollCtx.Err() == nil && len(failed) != 0 {
 		c.rewind(failed, retryAt)
 	}
+
 	return true
 }
 
 func (c *Consumer) rewind(failed <-chan *kgo.Record, retryAt map[partition]time.Time) {
 	paused := make(map[string][]int32)
 	offsets := make(map[string]map[int32]kgo.EpochOffset)
+
 	for record := range failed {
 		paused[record.Topic] = append(paused[record.Topic], record.Partition)
 		if offsets[record.Topic] == nil {
@@ -149,6 +156,7 @@ func (c *Consumer) rewind(failed <-chan *kgo.Record, retryAt map[partition]time.
 	// Reset buffered fetches while the poll still holds the partition assignment.
 	c.client.SetOffsets(offsets)
 	retry := time.Now().Add(partitionRetryDelay)
+
 	for topic, partitions := range paused {
 		for _, id := range partitions {
 			retryAt[partition{topic: topic, id: id}] = retry
@@ -159,6 +167,7 @@ func (c *Consumer) rewind(failed <-chan *kgo.Record, retryAt map[partition]time.
 func (c *Consumer) resumeDue(retryAt map[partition]time.Time, now time.Time) time.Time {
 	var next time.Time
 	resume := make(map[string][]int32)
+
 	for key, deadline := range retryAt {
 		if !deadline.After(now) {
 			resume[key.topic] = append(resume[key.topic], key.id)
@@ -170,5 +179,6 @@ func (c *Consumer) resumeDue(retryAt map[partition]time.Time, now time.Time) tim
 	if len(resume) != 0 {
 		c.client.ResumeFetchPartitions(resume)
 	}
+
 	return next
 }

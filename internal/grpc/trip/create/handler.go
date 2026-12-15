@@ -22,23 +22,32 @@ func (h *Handler) Handle(ctx context.Context, req *tripv1.CreateTripRequest) (*t
 	if err != nil {
 		return nil, err
 	}
+
 	driverID, err := convert.ParseUUID(req.GetDriverId(), "driver_id")
 	if err != nil {
 		return nil, err
 	}
+
 	start, err := convert.CoordinatesFromProto(req.GetStartPoint(), "start_point")
 	if err != nil {
 		return nil, err
 	}
+
 	end, err := convert.CoordinatesFromProto(req.GetEndPoint(), "end_point")
 	if err != nil {
 		return nil, err
 	}
+
 	created, err := h.usecase.Execute(ctx, model.CreateTripInput{
-		UserID: userID, DriverID: driverID, StartPoint: start, EndPoint: end, Price: req.GetPrice(),
+		UserID:     userID,
+		DriverID:   driverID,
+		StartPoint: start,
+		EndPoint:   end,
+		Price:      req.GetPrice(),
 	})
 	if err != nil {
 		return nil, err
 	}
+
 	return convert.TripToProto(created), nil
 }

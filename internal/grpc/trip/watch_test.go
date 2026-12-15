@@ -48,6 +48,7 @@ func TestWatchTripPositionsBroadcastAndFinish(t *testing.T) {
 	first, second := f.open(t, f.ctx, id), f.open(t, f.ctx, id)
 	point.ID++
 	f.registry.Publish(point)
+
 	for _, stream := range []tripv1.TripService_WatchTripPositionsClient{first, second} {
 		got, err := stream.Recv()
 		want := &tripv1.Position{
@@ -59,6 +60,7 @@ func TestWatchTripPositionsBroadcastAndFinish(t *testing.T) {
 		}
 	}
 	f.registry.CloseTrip(id)
+
 	for _, stream := range []tripv1.TripService_WatchTripPositionsClient{first, second} {
 		if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
 			t.Fatalf("finished stream: %v, want EOF", err)
@@ -104,6 +106,7 @@ func TestWatchTripPositionsDrainsBufferOnFinish(t *testing.T) {
 	reading, readDone := make(chan struct{}), make(chan struct{})
 	f.get.EXPECT().Execute(gomock.Any(), id).DoAndReturn(func(ctx context.Context, _ uuid.UUID) (trip.Trip, error) {
 		close(reading)
+
 		select {
 		case <-readDone:
 			return trip.Trip{ID: id, Status: trip.StatusActive}, nil
@@ -190,6 +193,7 @@ func TestWatchTripPositionsReleasesBlockedSend(t *testing.T) {
 			if err := awaitWatch(t, releaseCtx, f.service.sends.returned); err == nil {
 				t.Fatal("blocked Send succeeded before the slow client read")
 			}
+
 			var terminal error
 			for terminal == nil {
 				_, terminal = slow.Recv()
@@ -199,6 +203,7 @@ func TestWatchTripPositionsReleasesBlockedSend(t *testing.T) {
 					t.Fatalf("slow stream after overflow: %v", terminal)
 				}
 				publish(20)
+
 				return
 			}
 			if !errors.Is(terminal, io.EOF) {
@@ -215,17 +220,20 @@ func waitForBlockedSend(t *testing.T, ctx context.Context, returned <-chan error
 	t.Helper()
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
+
 	for {
 		var stacks bytes.Buffer
 		if err := pprof.Lookup("goroutine").WriteTo(&stacks, 2); err != nil {
 			t.Fatal(err)
 		}
+
 		for stack := range bytes.SplitSeq(stacks.Bytes(), []byte("\n\n")) {
 			if bytes.Contains(stack, []byte("(*slowWatchStream).Send")) &&
 				bytes.Contains(stack, []byte("transport.(*writeQuota).get")) {
 				return
 			}
 		}
+
 		select {
 		case err := <-returned:
 			t.Fatalf("second Send returned before reaching flow control: %v", err)
@@ -263,6 +271,7 @@ func newWatchFixture(t *testing.T) watchFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+
 	var listen net.ListenConfig
 	listener, err := listen.Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -276,6 +285,7 @@ func newWatchFixture(t *testing.T) watchFixture {
 			t.Error(err)
 		}
 	})
+
 	const window = 64*1024 - 1
 	conn, err := grpc.NewClient("passthrough:///"+listener.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithStaticConnWindowSize(window), grpc.WithStaticStreamWindowSize(window))
@@ -283,6 +293,7 @@ func newWatchFixture(t *testing.T) watchFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
+
 	return watchFixture{ctx: ctx, registry: registry, get: lookup, client: tripv1.NewTripServiceClient(conn), service: service}
 }
 
@@ -295,17 +306,21 @@ func (f watchFixture) open(t *testing.T, ctx context.Context, id uuid.UUID) trip
 	if _, err := stream.Header(); err != nil {
 		t.Fatal(err)
 	}
+
 	return stream
 }
 
 func awaitWatch[T any](t *testing.T, ctx context.Context, ch <-chan T) T {
 	t.Helper()
+
 	select {
 	case value := <-ch:
 		return value
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
+
 		var zero T
+
 		return zero
 	}
 }
@@ -322,6 +337,7 @@ func (s *observedWatchService) WatchTripPositions(req *tripv1.WatchTripPositions
 	}
 	err := s.Service.WatchTripPositions(req, stream)
 	s.finished <- err
+
 	return err
 }
 
@@ -342,5 +358,6 @@ func (s *slowWatchStream) Send(position *tripv1.Position) error {
 	s.sends.started <- struct{}{}
 	err := s.TripService_WatchTripPositionsServer.Send(position)
 	s.sends.returned <- err
+
 	return err
 }

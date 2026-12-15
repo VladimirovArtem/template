@@ -21,9 +21,11 @@ func (h *Handler) Handle(ctx context.Context, req *tripv1.FinishTripRequest) (*t
 	if err != nil {
 		return nil, err
 	}
+
 	finished, err := h.usecase.Execute(ctx, id)
 	if err != nil {
 		return nil, err
 	}
+
 	return convert.TripToProto(finished), nil
 }
