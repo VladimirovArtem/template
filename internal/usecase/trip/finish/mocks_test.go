@@ -160,3 +160,90 @@ func (mr *MocktripObserverMockRecorder) Completed(arg0, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Completed", reflect.TypeOf((*MocktripObserver)(nil).Completed), arg0, arg1)
 }
+
+// MockcompletionPublisher is a mock of completionPublisher interface.
+type MockcompletionPublisher struct {
+	ctrl     *gomock.Controller
+	recorder *MockcompletionPublisherMockRecorder
+	isgomock struct{}
+}
+
+// MockcompletionPublisherMockRecorder is the mock recorder for MockcompletionPublisher.
+type MockcompletionPublisherMockRecorder struct {
+	mock *MockcompletionPublisher
+}
+
+// NewMockcompletionPublisher creates a new mock instance.
+func NewMockcompletionPublisher(ctrl *gomock.Controller) *MockcompletionPublisher {
+	mock := &MockcompletionPublisher{ctrl: ctrl}
+	mock.recorder = &MockcompletionPublisherMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockcompletionPublisher) EXPECT() *MockcompletionPublisherMockRecorder {
+	return m.recorder
+}
+
+// PublishCompleted mocks base method.
+func (m *MockcompletionPublisher) PublishCompleted(arg0 context.Context, arg1 trip.Trip) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "PublishCompleted", arg0, arg1)
+}
+
+// PublishCompleted indicates an expected call of PublishCompleted.
+func (mr *MockcompletionPublisherMockRecorder) PublishCompleted(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PublishCompleted", reflect.TypeOf((*MockcompletionPublisher)(nil).PublishCompleted), arg0, arg1)
+}
+
+// MockpositionSubscriptions is a mock of positionSubscriptions interface.
+type MockpositionSubscriptions struct {
+	ctrl     *gomock.Controller
+	recorder *MockpositionSubscriptionsMockRecorder
+	isgomock struct{}
+}
+
+// MockpositionSubscriptionsMockRecorder is the mock recorder for MockpositionSubscriptions.
+type MockpositionSubscriptionsMockRecorder struct {
+	mock *MockpositionSubscriptions
+}
+
+// NewMockpositionSubscriptions creates a new mock instance.
+func NewMockpositionSubscriptions(ctrl *gomock.Controller) *MockpositionSubscriptions {
+	mock := &MockpositionSubscriptions{ctrl: ctrl}
+	mock.recorder = &MockpositionSubscriptionsMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockpositionSubscriptions) EXPECT() *MockpositionSubscriptionsMockRecorder {
+	return m.recorder
+}
+
+// CloseTrip mocks base method.
+func (m *MockpositionSubscriptions) CloseTrip(arg0 uuid.UUID) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "CloseTrip", arg0)
+}
+
+// CloseTrip indicates an expected call of CloseTrip.
+func (mr *MockpositionSubscriptionsMockRecorder) CloseTrip(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CloseTrip", reflect.TypeOf((*MockpositionSubscriptions)(nil).CloseTrip), arg0)
+}
+
+// LockTrip mocks base method.
+func (m *MockpositionSubscriptions) LockTrip(arg0 context.Context, arg1 uuid.UUID) (func(), error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LockTrip", arg0, arg1)
+	ret0, _ := ret[0].(func())
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LockTrip indicates an expected call of LockTrip.
+func (mr *MockpositionSubscriptionsMockRecorder) LockTrip(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LockTrip", reflect.TypeOf((*MockpositionSubscriptions)(nil).LockTrip), arg0, arg1)
+}

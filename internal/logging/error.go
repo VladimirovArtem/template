@@ -7,6 +7,9 @@ import (
 	"io"
 	"log/slog"
 	"net"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var ErrPanic = errors.New("request panic")
@@ -22,6 +25,9 @@ func ErrorType(err error) string {
 			return code
 		}
 		return "postgresql_error"
+	}
+	if code, ok := grpcErrorCode(err); ok {
+		return code.String()
 	}
 	switch {
 	case errors.Is(err, ErrPanic):
@@ -47,7 +53,20 @@ func ErrorAttrs(err error) []slog.Attr {
 	if errors.As(err, &postgres) {
 		return append(attrs, slog.String("cause", "PostgreSQL rejected the operation"), slog.String("sqlstate", kind))
 	}
+	if code, ok := grpcErrorCode(err); ok {
+		attrs = append(attrs, slog.Int("rpc.grpc.status_code", int(code)))
+	}
 	return append(attrs, slog.String("cause", SafeError{Cause: err}.Error()))
+}
+
+func grpcErrorCode(err error) (codes.Code, bool) {
+	var rpc interface{ GRPCStatus() *status.Status }
+	if errors.As(err, &rpc) {
+		if st := rpc.GRPCStatus(); st != nil {
+			return st.Code(), true
+		}
+	}
+	return codes.OK, false
 }
 
 type SafeError struct {
@@ -55,6 +74,9 @@ type SafeError struct {
 }
 
 func (e SafeError) Error() string {
+	if code, ok := grpcErrorCode(e.Cause); ok {
+		return "gRPC operation failed: " + code.String()
+	}
 	switch ErrorType(e.Cause) {
 	case "deadline_exceeded":
 		return "operation timed out"

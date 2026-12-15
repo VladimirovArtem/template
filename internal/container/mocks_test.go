@@ -156,16 +156,68 @@ func (m *MockpushClient) EXPECT() *MockpushClientMockRecorder {
 	return m.recorder
 }
 
-// CloseIdleConnections mocks base method.
-func (m *MockpushClient) CloseIdleConnections() {
+// Close mocks base method.
+func (m *MockpushClient) Close() error {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "CloseIdleConnections")
+	ret := m.ctrl.Call(m, "Close")
+	ret0, _ := ret[0].(error)
+	return ret0
 }
 
-// CloseIdleConnections indicates an expected call of CloseIdleConnections.
-func (mr *MockpushClientMockRecorder) CloseIdleConnections() *gomock.Call {
+// Close indicates an expected call of Close.
+func (mr *MockpushClientMockRecorder) Close() *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "CloseIdleConnections", reflect.TypeOf((*MockpushClient)(nil).CloseIdleConnections))
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Close", reflect.TypeOf((*MockpushClient)(nil).Close))
+}
+
+// MockkafkaClient is a mock of kafkaClient interface.
+type MockkafkaClient struct {
+	ctrl     *gomock.Controller
+	recorder *MockkafkaClientMockRecorder
+	isgomock struct{}
+}
+
+// MockkafkaClientMockRecorder is the mock recorder for MockkafkaClient.
+type MockkafkaClientMockRecorder struct {
+	mock *MockkafkaClient
+}
+
+// NewMockkafkaClient creates a new mock instance.
+func NewMockkafkaClient(ctrl *gomock.Controller) *MockkafkaClient {
+	mock := &MockkafkaClient{ctrl: ctrl}
+	mock.recorder = &MockkafkaClientMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockkafkaClient) EXPECT() *MockkafkaClientMockRecorder {
+	return m.recorder
+}
+
+// Close mocks base method.
+func (m *MockkafkaClient) Close() {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Close")
+}
+
+// Close indicates an expected call of Close.
+func (mr *MockkafkaClientMockRecorder) Close() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Close", reflect.TypeOf((*MockkafkaClient)(nil).Close))
+}
+
+// LeaveGroupContext mocks base method.
+func (m *MockkafkaClient) LeaveGroupContext(arg0 context.Context) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LeaveGroupContext", arg0)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// LeaveGroupContext indicates an expected call of LeaveGroupContext.
+func (mr *MockkafkaClientMockRecorder) LeaveGroupContext(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LeaveGroupContext", reflect.TypeOf((*MockkafkaClient)(nil).LeaveGroupContext), arg0)
 }
 
 // MockdatabasePool is a mock of databasePool interface.

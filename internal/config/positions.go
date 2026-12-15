@@ -2,12 +2,13 @@ package config
 
 import (
 	"fmt"
-	"net/url"
+	"net"
 	"os"
 	"strconv"
-	"strings"
 	"time"
 )
+
+const maxPositionWorkers = 128
 
 type Positions struct {
 	CheckInterval  time.Duration
@@ -16,7 +17,7 @@ type Positions struct {
 	Workers        int
 	QueueSize      int
 	ScanBatchSize  int
-	PushURL        string
+	PushGRPCAddr   string
 }
 
 func loadPositions() (Positions, error) {
@@ -36,11 +37,16 @@ func loadPositions() (Positions, error) {
 	if cfg.StaleAfter%time.Microsecond != 0 {
 		return cfg, fmt.Errorf("POSITION_STALE_AFTER: must be a whole number of microseconds")
 	}
+	workers, err := strconv.Atoi(os.Getenv("POSITION_WORKERS"))
+	if err != nil || workers < 1 || workers > maxPositionWorkers {
+		return cfg, fmt.Errorf("POSITION_WORKERS: required integer in 1..%d", maxPositionWorkers)
+	}
+	cfg.Workers = workers
 	for _, setting := range []struct {
 		name string
 		dest *int
 	}{
-		{"POSITION_WORKERS", &cfg.Workers}, {"POSITION_QUEUE_SIZE", &cfg.QueueSize}, {"POSITION_SCAN_BATCH_SIZE", &cfg.ScanBatchSize},
+		{"POSITION_QUEUE_SIZE", &cfg.QueueSize}, {"POSITION_SCAN_BATCH_SIZE", &cfg.ScanBatchSize},
 	} {
 		value, err := strconv.Atoi(os.Getenv(setting.name))
 		if err != nil || value <= 0 {
@@ -48,12 +54,10 @@ func loadPositions() (Positions, error) {
 		}
 		*setting.dest = value
 	}
-	cfg.PushURL = os.Getenv("PUSH_HTTP_URL")
-	u, err := url.Parse(cfg.PushURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil ||
-		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" || strings.HasSuffix(u.Host, ":") ||
-		(u.Port() != "" && !validPort(u.Port())) {
-		return cfg, fmt.Errorf("PUSH_HTTP_URL: required absolute HTTP(S) URL without credentials, query or fragment; port must be in 1..65535")
+	cfg.PushGRPCAddr = os.Getenv("PUSH_GRPC_ADDR")
+	host, port, err := net.SplitHostPort(cfg.PushGRPCAddr)
+	if err != nil || host == "" || !validHost(host) || !validPort(port) {
+		return cfg, fmt.Errorf("PUSH_GRPC_ADDR: required host:port with a port in 1..65535")
 	}
 	return cfg, nil
 }

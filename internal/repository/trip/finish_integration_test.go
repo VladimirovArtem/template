@@ -30,7 +30,7 @@ func TestFinishAndRepeatedFinish(t *testing.T) {
 		t.Fatal(err)
 	}
 	at := startedAt.Add(time.Hour)
-	finished, err := finish.New(repo, tx, func() time.Time { return at }, testEvents).Execute(ctx, created.ID)
+	finished, err := finish.New(repo, tx, func() time.Time { return at }, testEvents, nil, nil).Execute(ctx, created.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +49,7 @@ func TestFinishAndRepeatedFinish(t *testing.T) {
 		before[1].FromStatus == nil || *before[1].FromStatus != trip.StatusActive || before[1].ToStatus != trip.StatusCompleted || before[1].Reason != nil {
 		t.Fatalf("completion history: %+v", before)
 	}
-	if _, err := finish.New(repo, tx, func() time.Time { return at.Add(time.Hour) }, testEvents).Execute(ctx, created.ID); !errors.Is(err, trip.ErrCompleted) {
+	if _, err := finish.New(repo, tx, func() time.Time { return at.Add(time.Hour) }, testEvents, nil, nil).Execute(ctx, created.ID); !errors.Is(err, trip.ErrCompleted) {
 		t.Fatalf("repeat completion: %v", err)
 	}
 	found, err := repo.Get(ctx, created.ID)
@@ -71,7 +71,7 @@ func TestDriverAvailableAfterFinish(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := finish.New(repo, tx, time.Now, testEvents).Execute(ctx, first.ID); err != nil {
+	if _, err := finish.New(repo, tx, time.Now, testEvents, nil, nil).Execute(ctx, first.ID); err != nil {
 		t.Fatal(err)
 	}
 	input.UserID = uuid.New()

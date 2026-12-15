@@ -3,6 +3,7 @@ package positions
 import (
 	"context"
 	"log/slog"
+	"runtime/debug"
 	"time"
 
 	"go.opentelemetry.io/otel/codes"
@@ -52,17 +53,31 @@ func (s *scanner) scan(ctx context.Context) {
 	defer span.End()
 	rows := 0
 	defer func() { s.observer.RowsRead(ctx, rows) }()
+	var scanErr error
+	defer func() {
+		var stack []byte
+		if recover() != nil {
+			scanErr, stack = logging.ErrPanic, debug.Stack()
+		}
+		if scanErr == nil || (ctx.Err() != nil && stack == nil) {
+			return
+		}
+		const message = "stale trip scan failed"
+		span.SetStatus(codes.Error, message)
+		span.RecordError(logging.SafeError{Cause: scanErr})
+		attrs := logging.ErrorAttrs(scanErr)
+		if stack != nil {
+			attrs = append(attrs, slog.String("stack", string(stack)))
+		}
+		s.logger.LogAttrs(ctx, slog.LevelError, message, attrs...)
+	}()
+
 	checkedAt := s.now().UTC()
-	err := s.snapshot(ctx, func(ctx context.Context) error {
+	scanErr = s.snapshot(ctx, func(ctx context.Context) error {
 		var err error
 		rows, err = s.readBatches(ctx, checkedAt)
 		return err
 	})
-	if err != nil && ctx.Err() == nil {
-		span.SetStatus(codes.Error, "stale trip scan failed")
-		span.RecordError(logging.SafeError{Cause: err})
-		s.logger.LogAttrs(ctx, slog.LevelError, "stale trip scan failed", logging.ErrorAttrs(err)...)
-	}
 }
 
 func (s *scanner) readBatches(ctx context.Context, checkedAt time.Time) (int, error) {

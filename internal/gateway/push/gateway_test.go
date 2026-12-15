@@ -2,74 +2,71 @@ package push
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"io"
 	"net"
-	"net/http"
-	"net/http/httptest"
-	"strconv"
-	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	metricnoop "go.opentelemetry.io/otel/metric/noop"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/peer"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 
+	pushv1 "github.com/VladimirovArtem/template/internal/generated/push/v1"
 	"github.com/VladimirovArtem/template/internal/model"
 )
 
 const gatewayTestBudget = 20 * time.Second
 
-type auditedTransport struct {
-	*http.Transport
-	instrumented http.RoundTripper
-	attempts     atomic.Int64
-	readBytes    atomic.Int64
-	closed       atomic.Int64
-	replayable   atomic.Bool
+type testPushServer struct {
+	pushv1.UnimplementedPushServiceServer
+	send func(context.Context, *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error)
 }
 
-func (a *auditedTransport) RoundTrip(request *http.Request) (*http.Response, error) {
-	a.attempts.Add(1)
-	if request.GetBody != nil {
-		a.replayable.Store(true)
-	}
-	response, err := a.instrumented.RoundTrip(request)
-	if response != nil {
-		response.Body = &auditedBody{ReadCloser: response.Body, audit: a}
-	}
-	return response, err
+func (s *testPushServer) SendPush(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+	return s.send(ctx, req)
 }
 
-type auditedBody struct {
-	io.ReadCloser
-	audit *auditedTransport
-}
-
-func (b *auditedBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
-	b.audit.readBytes.Add(int64(n))
-	return n, err
-}
-
-func (b *auditedBody) Close() error {
-	b.audit.closed.Add(1)
-	return b.ReadCloser.Close()
-}
-
-func newAuditedGateway(t *testing.T, baseURL string, timeout time.Duration) (*Gateway, *auditedTransport) {
+func startPushTestServer(t *testing.T, stub *testPushServer) string {
 	t.Helper()
-	gateway, err := New(baseURL, timeout, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider())
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	audit := &auditedTransport{Transport: gateway.transport, instrumented: gateway.client.Transport}
-	gateway.client.Transport = audit
-	t.Cleanup(gateway.CloseIdleConnections)
-	return gateway, audit
+	server := grpc.NewServer()
+	pushv1.RegisterPushServiceServer(server, stub)
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		if err := <-served; err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+			t.Error(err)
+		}
+	})
+	return listener.Addr().String()
+}
+
+func newTestGateway(t *testing.T, addr string, timeout time.Duration) (*Gateway, *sdkmetric.ManualReader) {
+	t.Helper()
+	reader := sdkmetric.NewManualReader()
+	meters := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
+	t.Cleanup(func() {
+		if err := meters.Shutdown(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	gateway, err := New(addr, timeout, tracenoop.NewTracerProvider(), meters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = gateway.Close() })
+	return gateway, reader
 }
 
 func gatewayContext(t *testing.T) context.Context {
@@ -85,67 +82,107 @@ func testPositionRequest() model.PositionRequest {
 
 func TestGatewayRequestAndStatuses(t *testing.T) {
 	t.Parallel()
-	for _, status := range []int{202, 400, 429, 503, 200, 302, 307} {
-		t.Run(strconv.Itoa(status), func(t *testing.T) {
-			t.Parallel()
-			input := testPositionRequest()
-			var calls atomic.Int64
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				calls.Add(1)
-				if r.Method != http.MethodPost || r.URL.Path != "/api/v1/push" || r.URL.RawQuery != "" || r.Header.Get("Content-Type") != "application/json" {
-					t.Errorf("wrong push request: %s %s", r.Method, r.URL)
-				}
-				var body map[string]json.RawMessage
-				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-					t.Error(err)
-				}
-				var requestID, recipient, kind string
-				var data map[string]string
-				for key, destination := range map[string]any{"request_id": &requestID, "recipient_id": &recipient, "kind": &kind, "data": &data} {
-					if err := json.Unmarshal(body[key], destination); err != nil {
-						t.Error(err)
-					}
-				}
-				if len(body) != 4 || requestID != input.RequestID.String() || recipient != input.DriverID.String() || kind != "REQUEST_POSITION" ||
-					len(data) != 1 || data["trip_id"] != input.TripID.String() {
-					t.Errorf("wrong push JSON: %s", body)
-				}
-				w.Header().Set("Location", "/redirected")
-				w.WriteHeader(status)
-				_, _ = io.WriteString(w, strings.Repeat("private response payload", maxResponseBytes))
-			}))
-			t.Cleanup(server.Close)
-			gateway, audit := newAuditedGateway(t, server.URL+"/", gatewayTestBudget)
-			err := gateway.RequestPosition(gatewayContext(t), input)
-			if status == http.StatusAccepted {
-				if err != nil {
-					t.Fatal(err)
-				}
-			} else {
-				var statusErr *HTTPError
-				if !errors.As(err, &statusErr) || statusErr.StatusCode != status || statusErr.HTTPStatus() != status ||
-					!strings.Contains(err.Error(), strconv.Itoa(status)) || strings.Contains(err.Error(), "private response payload") {
-					t.Fatalf("HTTP error lost status or included response: %v", err)
-				}
-			}
-			if calls.Load() != 1 || audit.attempts.Load() != 1 || audit.closed.Load() != 1 || audit.readBytes.Load() > maxResponseBytes || audit.replayable.Load() {
-				t.Fatalf("attempts=%d calls=%d closes=%d bytes=%d replayable=%t", audit.attempts.Load(), calls.Load(), audit.closed.Load(), audit.readBytes.Load(), audit.replayable.Load())
-			}
-		})
+	ctx := gatewayContext(t)
+	type testCase struct {
+		input model.PositionRequest
+		code  codes.Code
 	}
+	expected := []testCase{
+		{testPositionRequest(), codes.OK},
+		{testPositionRequest(), codes.Unavailable},
+		{testPositionRequest(), codes.DeadlineExceeded},
+		{testPositionRequest(), codes.ResourceExhausted},
+	}
+	cases := make(map[string]testCase, len(expected))
+	for _, tt := range expected {
+		cases[tt.input.RequestID.String()] = tt
+	}
+	peers := make(chan string, len(expected)+1)
+	addr := startPushTestServer(t, &testPushServer{send: func(ctx context.Context, req *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		tt, ok := cases[req.GetRequestId()]
+		want := &pushv1.SendPushRequest{
+			RequestId: tt.input.RequestID.String(), RecipientId: tt.input.DriverID.String(),
+			Kind: pushv1.PushKind_PUSH_KIND_REQUEST_POSITION, Data: map[string]string{"trip_id": tt.input.TripID.String()},
+		}
+		if !ok || !proto.Equal(req, want) {
+			t.Errorf("SendPush request = %v, want %v", req, want)
+		}
+		client, ok := peer.FromContext(ctx)
+		if !ok {
+			t.Error("Push server has no client address")
+		} else {
+			peers <- client.Addr.String()
+		}
+		if tt.code != codes.OK {
+			return nil, status.Error(tt.code, "private response payload")
+		}
+		return &pushv1.SendPushResponse{MessageId: "accepted"}, nil
+	}})
+	gateway, reader := newTestGateway(t, addr, gatewayTestBudget)
+	var firstPeer string
+	for _, tt := range expected {
+		if err := gateway.RequestPosition(ctx, tt.input); status.Code(err) != tt.code {
+			t.Fatalf("SendPush error = %v, want %s", err, tt.code)
+		}
+		if len(peers) != 1 {
+			t.Fatalf("calls per request = %d, want 1", len(peers))
+		}
+		address := <-peers
+		if firstPeer == "" {
+			firstPeer = address
+		}
+		if address != firstPeer {
+			t.Fatalf("client address changed from %s to %s", firstPeer, address)
+		}
+	}
+	assertRPCDurations(t, reader, codes.OK, codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted)
+	if err := gateway.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if gateway.conn.GetState() != connectivity.Shutdown {
+		t.Fatal("Push connection remains open")
+	}
+}
+
+func TestGatewayTimeout(t *testing.T) {
+	t.Parallel()
+	ctx := gatewayContext(t)
+	const timeout = 250 * time.Millisecond
+	canceled := make(chan error, 1)
+	addr := startPushTestServer(t, &testPushServer{send: func(ctx context.Context, _ *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		if deadline, ok := ctx.Deadline(); !ok || time.Until(deadline) > 2*timeout {
+			t.Error("SendPush deadline did not use the gateway timeout")
+		}
+		<-ctx.Done()
+		canceled <- ctx.Err()
+		return nil, ctx.Err()
+	}})
+	gateway, reader := newTestGateway(t, addr, timeout)
+	if err := gateway.RequestPosition(ctx, testPositionRequest()); status.Code(err) != codes.DeadlineExceeded || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("SendPush timeout = %v", err)
+	}
+	select {
+	case err := <-canceled:
+		if err == nil {
+			t.Fatal("server call survived client timeout")
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	assertRPCDurations(t, reader, codes.DeadlineExceeded)
 }
 
 func TestGatewayCancellation(t *testing.T) {
 	t.Parallel()
 	ctx := gatewayContext(t)
-	entered := make(chan struct{})
-	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
+	entered, serverDone := make(chan struct{}), make(chan struct{})
+	addr := startPushTestServer(t, &testPushServer{send: func(ctx context.Context, _ *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
 		close(entered)
-		<-r.Context().Done()
-	}))
-	t.Cleanup(server.Close)
-	gateway, audit := newAuditedGateway(t, server.URL, gatewayTestBudget)
+		<-ctx.Done()
+		close(serverDone)
+		return nil, ctx.Err()
+	}})
+	gateway, reader := newTestGateway(t, addr, gatewayTestBudget)
 	requestCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 1)
@@ -158,98 +195,53 @@ func TestGatewayCancellation(t *testing.T) {
 	cancel()
 	select {
 	case err := <-done:
-		var httpErr *HTTPError
-		if !errors.Is(err, context.Canceled) || errors.As(err, &httpErr) || audit.attempts.Load() != 1 {
-			t.Fatalf("canceled request: %v, attempts=%d", err, audit.attempts.Load())
+		if status.Code(err) != codes.Canceled || !errors.Is(err, context.Canceled) {
+			t.Fatalf("SendPush cancellation = %v", err)
 		}
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
+	select {
+	case <-serverDone:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	assertRPCDurations(t, reader, codes.Canceled)
 }
 
-func TestGatewayTimeout(t *testing.T) {
-	t.Parallel()
-	server := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		_, _ = io.Copy(io.Discard, r.Body)
-		<-r.Context().Done()
-	}))
-	t.Cleanup(server.Close)
-	gateway, audit := newAuditedGateway(t, server.URL, 20*time.Millisecond)
-	err := gateway.RequestPosition(gatewayContext(t), testPositionRequest())
-	var httpErr *HTTPError
-	var network net.Error
-	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &network) || !network.Timeout() || errors.As(err, &httpErr) || audit.attempts.Load() != 1 {
-		t.Fatalf("request timeout: %v, attempts=%d", err, audit.attempts.Load())
+func TestGatewayRejectsNonPositiveTimeout(t *testing.T) {
+	meters := sdkmetric.NewMeterProvider()
+	t.Cleanup(func() { _ = meters.Shutdown(context.Background()) })
+	if gateway, err := New("push.invalid:9095", 0, tracenoop.NewTracerProvider(), meters); err == nil || gateway != nil {
+		t.Fatalf("gateway = %v, error = %v", gateway, err)
 	}
 }
 
-func TestGatewayTransportError(t *testing.T) {
-	t.Parallel()
-	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Error("closed server received request") }))
-	server.Close()
-	gateway, audit := newAuditedGateway(t, server.URL, gatewayTestBudget)
-	err := gateway.RequestPosition(gatewayContext(t), testPositionRequest())
-	var httpErr *HTTPError
-	var network net.Error
-	if err == nil || !errors.As(err, &network) || errors.As(err, &httpErr) || audit.attempts.Load() != 1 {
-		t.Fatalf("transport error: %v, attempts=%d", err, audit.attempts.Load())
-	}
-}
-
-func TestGatewayCloseIdleConnections(t *testing.T) {
-	t.Parallel()
-	ctx := gatewayContext(t)
-	closed := make(chan struct{}, 1)
-	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusAccepted)
-		_, _ = io.WriteString(w, `{"message_id":"accepted","accepted_at":"2026-11-01T12:00:00Z"}`)
-	}))
-	server.Config.ConnState = func(_ net.Conn, state http.ConnState) {
-		if state == http.StateClosed {
-			closed <- struct{}{}
-		}
-	}
-	server.Start()
-	t.Cleanup(server.Close)
-	gateway, _ := newAuditedGateway(t, server.URL, gatewayTestBudget)
-	if err := gateway.RequestPosition(ctx, testPositionRequest()); err != nil {
+func assertRPCDurations(t *testing.T, reader *sdkmetric.ManualReader, expected ...codes.Code) {
+	t.Helper()
+	var output metricdata.ResourceMetrics
+	if err := reader.Collect(t.Context(), &output); err != nil {
 		t.Fatal(err)
 	}
-	gateway.CloseIdleConnections()
-	select {
-	case <-closed:
-	case <-ctx.Done():
-		t.Fatal("idle connection did not close")
+	if len(output.ScopeMetrics) != 1 || len(output.ScopeMetrics[0].Metrics) != 1 {
+		t.Fatalf("unexpected Push metrics: %v", output.ScopeMetrics)
 	}
-}
-
-func TestGatewayInvalidConfiguration(t *testing.T) {
-	t.Parallel()
-	for _, tt := range []struct {
-		name, base string
-		timeout    time.Duration
-	}{
-		{"empty URL", "", time.Second},
-		{"relative URL", "/push", time.Second},
-		{"unsupported scheme", "ftp://example.invalid", time.Second},
-		{"missing host", "http://", time.Second},
-		{"empty hostname", "http://:8080", time.Second},
-		{"invalid syntax", "http://[::1", time.Second},
-		{"invalid port", "http://example.invalid:no", time.Second},
-		{"zero port", "http://example.invalid:0", time.Second},
-		{"large port", "http://example.invalid:65536", time.Second},
-		{"credentials", "http://user:password@example.invalid", time.Second},
-		{"query", "http://example.invalid?key=value", time.Second},
-		{"empty query", "http://example.invalid?", time.Second},
-		{"fragment", "http://example.invalid#fragment", time.Second},
-		{"zero timeout", "https://example.invalid", 0},
-		{"negative timeout", "https://example.invalid", -time.Second},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			if gateway, err := New(tt.base, tt.timeout, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider()); err == nil || gateway != nil {
-				t.Fatalf("New = %+v, %v", gateway, err)
-			}
-		})
+	item := output.ScopeMetrics[0].Metrics[0]
+	histogram, ok := item.Data.(metricdata.Histogram[float64])
+	if !ok || item.Name != "rpc.client.duration" || item.Unit != "s" || len(histogram.DataPoints) != len(expected) {
+		t.Fatalf("Push duration metric: %+v", item)
+	}
+	want := make(map[int64]bool, len(expected))
+	for _, code := range expected {
+		want[int64(code)] = true
+	}
+	for _, point := range histogram.DataPoints {
+		method, hasMethod := point.Attributes.Value("rpc.method")
+		code, hasCode := point.Attributes.Value("rpc.grpc.status_code")
+		if !hasMethod || !hasCode || method.AsString() != "SendPush" || !want[code.AsInt64()] || point.Attributes.Len() != 2 ||
+			point.Count != 1 || point.Sum < 0 {
+			t.Fatalf("Push duration data point: %+v", point)
+		}
+		delete(want, code.AsInt64())
 	}
 }

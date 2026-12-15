@@ -26,6 +26,12 @@ type positionRepository interface {
 	InsertPosition(context.Context, trip.Position) (trip.Position, error)
 }
 
+type finishRepository interface {
+	Get(context.Context, uuid.UUID) (trip.Trip, error)
+	Finish(context.Context, trip.Trip) (trip.Trip, error)
+	AddHistory(context.Context, model.TripHistory) error
+}
+
 type txManager interface {
 	Do(context.Context, func(context.Context) error) error
 }
@@ -39,6 +45,7 @@ var (
 	_ scanRepository     = (*MockscanRepository)(nil)
 	_ positionGateway    = (*MockpositionGateway)(nil)
 	_ positionRepository = (*MockpositionRepository)(nil)
+	_ finishRepository   = (*MockfinishRepository)(nil)
 	_ txManager          = (*MocktxManager)(nil)
 	_ scanTicker         = (*MockscanTicker)(nil)
 )

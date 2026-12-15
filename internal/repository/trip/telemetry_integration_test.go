@@ -83,7 +83,7 @@ func TestHTTPPostgresTelemetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	creator := create.New(repo, tx, uuid.New, time.Now, events)
-	finisher := finish.New(repo, tx, time.Now, events)
+	finisher := finish.New(repo, tx, time.Now, events, nil, nil)
 	created, err := creator.Execute(ctx, input)
 	if err != nil {
 		t.Fatal(err)

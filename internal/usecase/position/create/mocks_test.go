@@ -183,3 +183,54 @@ func (mr *MockpositionObserverMockRecorder) Saved(arg0 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Saved", reflect.TypeOf((*MockpositionObserver)(nil).Saved), arg0)
 }
+
+// MockpositionPublisher is a mock of positionPublisher interface.
+type MockpositionPublisher struct {
+	ctrl     *gomock.Controller
+	recorder *MockpositionPublisherMockRecorder
+	isgomock struct{}
+}
+
+// MockpositionPublisherMockRecorder is the mock recorder for MockpositionPublisher.
+type MockpositionPublisherMockRecorder struct {
+	mock *MockpositionPublisher
+}
+
+// NewMockpositionPublisher creates a new mock instance.
+func NewMockpositionPublisher(ctrl *gomock.Controller) *MockpositionPublisher {
+	mock := &MockpositionPublisher{ctrl: ctrl}
+	mock.recorder = &MockpositionPublisherMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockpositionPublisher) EXPECT() *MockpositionPublisherMockRecorder {
+	return m.recorder
+}
+
+// LockTrip mocks base method.
+func (m *MockpositionPublisher) LockTrip(arg0 context.Context, arg1 uuid.UUID) (func(), error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "LockTrip", arg0, arg1)
+	ret0, _ := ret[0].(func())
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// LockTrip indicates an expected call of LockTrip.
+func (mr *MockpositionPublisherMockRecorder) LockTrip(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LockTrip", reflect.TypeOf((*MockpositionPublisher)(nil).LockTrip), arg0, arg1)
+}
+
+// Publish mocks base method.
+func (m *MockpositionPublisher) Publish(arg0 trip.Position) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "Publish", arg0)
+}
+
+// Publish indicates an expected call of Publish.
+func (mr *MockpositionPublisherMockRecorder) Publish(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Publish", reflect.TypeOf((*MockpositionPublisher)(nil).Publish), arg0)
+}

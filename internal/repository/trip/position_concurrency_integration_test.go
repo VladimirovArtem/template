@@ -23,7 +23,7 @@ func TestPositionConcurrentFinish(t *testing.T) {
 			repo, tx, created := positionFixture(t)
 			at := time.Now().UTC().Truncate(time.Microsecond)
 			saver := newPositionSaver(t, repo, tx, func() time.Time { return at })
-			finisher := finish.New(repo, tx, func() time.Time { return at.Add(time.Second) }, testEvents)
+			finisher := finish.New(repo, tx, func() time.Time { return at.Add(time.Second) }, testEvents, nil, nil)
 			saveOperation := func(txCtx context.Context) error {
 				_, err := saver.Execute(txCtx, model.CreatePositionInput{TripID: created.ID, RecordedAt: at})
 				return err

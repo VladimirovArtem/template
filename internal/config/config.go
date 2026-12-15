@@ -12,8 +12,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
+const maxDatabaseConns = 64
+
 type Config struct {
 	HTTPAddr          string
+	GRPCAddr          string
 	LogLevel          slog.Level
 	ShutdownTimeout   time.Duration
 	ReadTimeout       time.Duration
@@ -24,14 +27,25 @@ type Config struct {
 	Pool              *pgxpool.Config
 	Telemetry         Telemetry
 	Positions         Positions
+	Kafka             Kafka
 }
 
 func Load() (Config, error) {
 	var cfg Config
-	cfg.HTTPAddr = os.Getenv("HTTP_ADDR")
-	host, port, err := net.SplitHostPort(cfg.HTTPAddr)
-	if err != nil || !validHost(host) || !validPort(port) {
-		return cfg, fmt.Errorf("HTTP_ADDR: required host:port with a port in 1..65535 (for example :8080)")
+	for _, setting := range []struct {
+		name    string
+		example string
+		dest    *string
+	}{
+		{"HTTP_ADDR", ":8080", &cfg.HTTPAddr},
+		{"GRPC_ADDR", ":9091", &cfg.GRPCAddr},
+	} {
+		addr := os.Getenv(setting.name)
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil || !validHost(host) || !validPort(port) {
+			return cfg, fmt.Errorf("%s: required host:port with a port in 1..65535 (for example %s)", setting.name, setting.example)
+		}
+		*setting.dest = addr
 	}
 	switch strings.ToLower(os.Getenv("LOG_LEVEL")) {
 	case "debug":
@@ -89,6 +103,9 @@ func Load() (Config, error) {
 	if err != nil {
 		return cfg, err
 	}
+	if pool.MinIdleConns < 0 || pool.MinIdleConns > maxConns {
+		return cfg, fmt.Errorf("DATABASE_URL: pool_min_idle_conns must be in 0..%d (DATABASE_MAX_CONNS)", maxConns)
+	}
 	pool.MaxConns = maxConns
 	pool.MinConns = minConns
 	pool.MaxConnLifetime = lifetime
@@ -102,13 +119,22 @@ func Load() (Config, error) {
 	if err != nil {
 		return cfg, err
 	}
+	cfg.Kafka, err = loadKafka()
+	if err != nil {
+		return cfg, err
+	}
+	publishBudget := cfg.WriteTimeout - cfg.QueryTimeout
+	if cfg.Kafka.PublishTimeout >= publishBudget {
+		return cfg, fmt.Errorf("BROKER_PUBLISH_TIMEOUT: must be less than HTTP_WRITE_TIMEOUT - DATABASE_QUERY_TIMEOUT (%s), got %s",
+			publishBudget, cfg.Kafka.PublishTimeout)
+	}
 	return cfg, nil
 }
 
 func connectionCount(name string, minimum int64) (int32, error) {
 	value, err := strconv.ParseInt(os.Getenv(name), 10, 32)
-	if err != nil || value < minimum {
-		return 0, fmt.Errorf("%s: required integer in %d..2147483647", name, minimum)
+	if err != nil || value < minimum || value > maxDatabaseConns {
+		return 0, fmt.Errorf("%s: required integer in %d..%d", name, minimum, maxDatabaseConns)
 	}
 	return int32(value), nil
 }

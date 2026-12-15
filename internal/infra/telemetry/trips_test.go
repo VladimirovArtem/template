@@ -77,7 +77,7 @@ func TestBusinessSignalsAfterCommit(t *testing.T) {
 					repo.EXPECT().Get(gomock.Eq(txCtx), id).Return(active, nil)
 					repo.EXPECT().Finish(gomock.Eq(txCtx), completed).Return(completed, nil)
 					repo.EXPECT().AddHistory(gomock.Eq(txCtx), model.TripHistory{TripID: id, FromStatus: &from, ToStatus: trip.StatusCompleted}).Return(nil)
-					_, err = finish.New(repo, tx, func() time.Time { return at }, events).Execute(ctx, id)
+					_, err = finish.New(repo, tx, func() time.Time { return at }, events, nil, nil).Execute(ctx, id)
 				}
 				if committed && err != nil || !committed && !errors.Is(err, commitErr) {
 					t.Fatalf("usecase result: %v", err)

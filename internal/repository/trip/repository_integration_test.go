@@ -62,7 +62,7 @@ func TestMissingTrip(t *testing.T) {
 	if _, err := get.New(repo).Execute(ctx, id); !errors.Is(err, trip.ErrNotFound) {
 		t.Fatalf("get missing trip: %v", err)
 	}
-	if _, err := finish.New(repo, tx, time.Now, testEvents).Execute(ctx, id); !errors.Is(err, trip.ErrNotFound) {
+	if _, err := finish.New(repo, tx, time.Now, testEvents, nil, nil).Execute(ctx, id); !errors.Is(err, trip.ErrNotFound) {
 		t.Fatalf("finish missing trip: %v", err)
 	}
 	if history := readHistory(t, ctx, id); len(history) != 0 {

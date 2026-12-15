@@ -47,7 +47,7 @@ func TestPositionsHTTP(t *testing.T) {
 	}
 	router, err := transport.NewRouter(
 		createhandler.New(create.New(repo, tx, uuid.New, time.Now, testEvents), writer),
-		gethandler.New(get.New(repo), writer), finishhandler.New(finish.New(repo, tx, time.Now, testEvents), writer),
+		gethandler.New(get.New(repo), writer), finishhandler.New(finish.New(repo, tx, time.Now, testEvents, nil, nil), writer),
 		positioncreatehandler.New(newPositionSaver(t, repo, tx, func() time.Time { return now }), writer),
 		positionlisthandler.New(positionlist.New(repo), writer), health.New(testPool, queryTimeout, writer), writer, instrumentation,
 	)

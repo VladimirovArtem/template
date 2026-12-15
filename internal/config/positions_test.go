@@ -8,12 +8,12 @@ import (
 
 func TestLoadPositions(t *testing.T) {
 	const checkIntervalKey = "POSITION_CHECK_INTERVAL"
-	const pushURLKey = "PUSH_HTTP_URL"
+	const pushAddrKey = "PUSH_GRPC_ADDR"
 	const staleAfterKey = "POSITION_STALE_AFTER"
 	const workersKey = "POSITION_WORKERS"
 	defaults := map[string]string{
 		checkIntervalKey: "30s", staleAfterKey: "60s", workersKey: "4",
-		"POSITION_QUEUE_SIZE": "100", "POSITION_SCAN_BATCH_SIZE": "100", pushURLKey: "https://push.invalid", "PUSH_REQUEST_TIMEOUT": "1s",
+		"POSITION_QUEUE_SIZE": "100", "POSITION_SCAN_BATCH_SIZE": "100", pushAddrKey: "push.invalid:9095", "PUSH_REQUEST_TIMEOUT": "1s",
 	}
 	for _, tt := range []struct{ name, key, value string }{
 		{name: "valid"},
@@ -27,16 +27,14 @@ func TestLoadPositions(t *testing.T) {
 		{"queue negative", "POSITION_QUEUE_SIZE", "-1"},
 		{"batch missing", "POSITION_SCAN_BATCH_SIZE", ""},
 		{"timeout zero", "PUSH_REQUEST_TIMEOUT", "0s"},
-		{"URL missing", pushURLKey, ""},
-		{"relative URL", pushURLKey, "/push"},
-		{"URL scheme", pushURLKey, "ftp://push.invalid"},
-		{"URL missing host", pushURLKey, "http://"},
-		{"URL credentials", pushURLKey, "http://user:secret-value@push.invalid"},
-		{"URL query", pushURLKey, "https://push.invalid?token=secret-value"},
-		{"URL fragment", pushURLKey, "https://push.invalid#secret-value"},
-		{"URL bad port", pushURLKey, "https://push.invalid:65536"},
-		{"URL empty port", pushURLKey, "https://push.invalid:"},
-		{"URL bad syntax", pushURLKey, "https://[secret-value"},
+		{"address missing", pushAddrKey, ""},
+		{"host missing", pushAddrKey, ":9095"},
+		{"port missing", pushAddrKey, "push.invalid"},
+		{"URL instead of address", pushAddrKey, "https://push.invalid:9095"},
+		{"credentials", pushAddrKey, "user:secret-value@push.invalid:9095"},
+		{"invalid host", pushAddrKey, "push_invalid:9095"},
+		{"port out of range", pushAddrKey, "push.invalid:65536"},
+		{"empty port", pushAddrKey, "push.invalid:"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			for key, value := range defaults {
@@ -53,7 +51,7 @@ func TestLoadPositions(t *testing.T) {
 				return
 			}
 			if err != nil || cfg.CheckInterval != 30*time.Second || cfg.StaleAfter != time.Minute || cfg.Workers != 4 || cfg.QueueSize != 100 ||
-				cfg.ScanBatchSize != 100 || cfg.PushURL != defaults[pushURLKey] || cfg.RequestTimeout != time.Second {
+				cfg.ScanBatchSize != 100 || cfg.PushGRPCAddr != defaults[pushAddrKey] || cfg.RequestTimeout != time.Second {
 				t.Fatalf("positions configuration: %+v, %v", cfg, err)
 			}
 		})

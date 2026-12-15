@@ -27,3 +27,8 @@ type positionCanceler interface {
 type positionObserver interface {
 	Saved(context.Context)
 }
+
+type positionPublisher interface {
+	LockTrip(context.Context, uuid.UUID) (func(), error)
+	Publish(trip.Position)
+}

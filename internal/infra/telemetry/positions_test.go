@@ -71,7 +71,7 @@ func TestSavedPositionCancelsRealQueueOnlyAfterCommit(t *testing.T) {
 				}
 				return nil
 			})
-			_, err = positioncreate.New(repo, tx, func() time.Time { return at }, pool, events).Execute(ctx, model.CreatePositionInput{TripID: id, RecordedAt: at})
+			_, err = positioncreate.New(repo, tx, func() time.Time { return at }, pool, events, nil).Execute(ctx, model.CreatePositionInput{TripID: id, RecordedAt: at})
 			if committed && err != nil || !committed && !errors.Is(err, commitErr) {
 				t.Fatal(err)
 			}

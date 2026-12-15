@@ -48,9 +48,10 @@ type queue struct {
 func newQueue(capacity int) *queue {
 	q := &queue{
 		capacity: capacity,
-		oldest:   tripHeap{items: make([]*entry, 0, capacity), order: oldestFirst},
-		newest:   tripHeap{items: make([]*entry, 0, capacity), order: newestFirst},
-		waiting:  make(map[uuid.UUID]*entry, capacity), inFlight: make(map[uuid.UUID]activeRequest),
+		oldest:   tripHeap{order: oldestFirst, capacity: capacity},
+		newest:   tripHeap{order: newestFirst, capacity: capacity},
+		waiting:  make(map[uuid.UUID]*entry),
+		inFlight: make(map[uuid.UUID]activeRequest),
 	}
 	q.ready = sync.NewCond(&q.mu)
 	return q

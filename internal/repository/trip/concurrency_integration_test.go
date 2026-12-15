@@ -113,7 +113,7 @@ func TestConcurrentFinish(t *testing.T) {
 		go func() {
 			defer workers.Done()
 			at := startedAt.Add(time.Hour + time.Duration(i)*time.Microsecond)
-			finisher := finish.New(repo, tx, func() time.Time { return at }, testEvents)
+			finisher := finish.New(repo, tx, func() time.Time { return at }, testEvents, nil, nil)
 			ready.Done()
 			select {
 			case <-start:

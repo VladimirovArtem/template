@@ -24,3 +24,12 @@ type txManager interface {
 type tripObserver interface {
 	Completed(context.Context, uuid.UUID)
 }
+
+type completionPublisher interface {
+	PublishCompleted(context.Context, trip.Trip)
+}
+
+type positionSubscriptions interface {
+	LockTrip(context.Context, uuid.UUID) (func(), error)
+	CloseTrip(uuid.UUID)
+}
