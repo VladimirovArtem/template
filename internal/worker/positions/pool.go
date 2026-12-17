@@ -173,6 +173,10 @@ func (p *Pool) request(trip task) {
 			duration = time.Since(attempt.started)
 		}
 		canceled := p.queue.complete(trip.ID)
+		if !canceled && errors.Is(attempt.err, model.ErrPositionRequestObsolete) {
+			p.observer.Canceled(ctx)
+			canceled = true
+		}
 		if span != nil {
 			defer span.End()
 		}
@@ -189,6 +193,11 @@ func (p *Pool) request(trip task) {
 	if attempt.err = requestCtx.Err(); attempt.err != nil {
 		return
 	}
+	if gate, ok := p.gateway.(interface{ CheckAvailable() error }); ok {
+		if attempt.err = gate.CheckAvailable(); attempt.err != nil {
+			return
+		}
+	}
 	var current bool
 	attempt.rechecking = true
 	current, attempt.err = p.checker.StillStale(requestCtx, trip.StaleTrip)
@@ -199,7 +208,7 @@ func (p *Pool) request(trip task) {
 	if !current {
 		return
 	}
-	input := model.PositionRequest{RequestID: uuid.New(), TripID: trip.ID, DriverID: trip.DriverID}
+	input := model.PositionRequest{RequestID: uuid.New(), TripID: trip.ID, DriverID: trip.DriverID, ReferenceAt: trip.ReferenceAt}
 	if attempt.err = requestCtx.Err(); attempt.err != nil {
 		return
 	}

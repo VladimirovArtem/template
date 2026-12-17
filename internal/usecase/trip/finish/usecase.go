@@ -16,12 +16,13 @@ type Usecase struct {
 	tx            txManager
 	now           func() time.Time
 	observer      tripObserver
-	publisher     completionPublisher
+	events        eventWriter
 	subscriptions positionSubscriptions
+	requests      positionRequests
 }
 
-func New(repo tripRepository, tx txManager, now func() time.Time, observer tripObserver, publisher completionPublisher, subscriptions positionSubscriptions) *Usecase {
-	return &Usecase{repo: repo, tx: tx, now: now, observer: observer, publisher: publisher, subscriptions: subscriptions}
+func New(repo tripRepository, tx txManager, now func() time.Time, observer tripObserver, events eventWriter, subscriptions positionSubscriptions, requests positionRequests) *Usecase {
+	return &Usecase{repo: repo, tx: tx, now: now, observer: observer, events: events, subscriptions: subscriptions, requests: requests}
 }
 
 func (u *Usecase) Execute(ctx context.Context, id uuid.UUID) (trip.Trip, error) {
@@ -30,9 +31,6 @@ func (u *Usecase) Execute(ctx context.Context, id uuid.UUID) (trip.Trip, error) 
 		return trip.Trip{}, fmt.Errorf("finish trip: %w", err)
 	}
 	u.observer.Completed(ctx, finished.ID)
-	if u.publisher != nil {
-		u.publisher.PublishCompleted(ctx, finished)
-	}
 	return finished, nil
 }
 
@@ -61,10 +59,20 @@ func (u *Usecase) complete(ctx context.Context, id uuid.UUID) (trip.Trip, error)
 		if err := u.repo.AddHistory(ctx, model.TripHistory{TripID: id, FromStatus: &from, ToStatus: trip.StatusCompleted}); err != nil {
 			return fmt.Errorf("record trip completion: %w", err)
 		}
+		event, err := model.NewTripCompleted(finished, u.now())
+		if err != nil {
+			return fmt.Errorf("create completion event: %w", err)
+		}
+		if err := u.events.InsertEvent(ctx, event); err != nil {
+			return fmt.Errorf("save completion event: %w", err)
+		}
 		return nil
 	})
 	if err != nil {
 		return trip.Trip{}, err
+	}
+	if u.requests != nil {
+		u.requests.Cancel(ctx, finished.ID)
 	}
 	if u.subscriptions != nil {
 		u.subscriptions.CloseTrip(finished.ID)

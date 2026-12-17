@@ -13,6 +13,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 
 	"github.com/VladimirovArtem/template/internal/infra/kafka"
+	"github.com/VladimirovArtem/template/internal/infra/retry"
 )
 
 const dlqFragmentSize = 128 << 10
@@ -29,6 +30,8 @@ type dlqHeader struct {
 }
 
 func (c *Consumer) sendDLQ(ctx context.Context, record *kgo.Record, reason, detail string) error {
+	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
 	metadata := []kgo.RecordHeader{
 		{Key: "dlq.reason", Value: []byte(reason)},
 		{Key: "dlq.error", Value: []byte(detail)},
@@ -76,8 +79,8 @@ func (c *Consumer) sendDLQFragments(ctx context.Context, record *kgo.Record, met
 }
 
 func (c *Consumer) publishDLQRecord(ctx context.Context, record *kgo.Record) error {
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-
-	return kafka.Produce(ctx, c.client, record)
+	return c.retries.Do(ctx, retry.DLQ, kafka.Temporary, func(ctx context.Context) error {
+		attempt := *record
+		return kafka.Produce(ctx, c.client, &attempt)
+	})
 }

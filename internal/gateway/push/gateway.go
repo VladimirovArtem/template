@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc/status"
 
 	pushv1 "github.com/VladimirovArtem/template/internal/generated/push/v1"
+	"github.com/VladimirovArtem/template/internal/infra/retry"
 	"github.com/VladimirovArtem/template/internal/logging"
 	"github.com/VladimirovArtem/template/internal/model"
 )
@@ -66,7 +67,8 @@ func (g *Gateway) RequestPosition(ctx context.Context, input model.PositionReque
 		Data:        map[string]string{"trip_id": input.TripID.String()},
 	}
 	started := time.Now()
-	_, err := g.client.SendPush(ctx, request)
+	var headers, trailers metadata.MD
+	_, err := g.client.SendPush(ctx, request, grpc.Header(&headers), grpc.Trailer(&trailers))
 	code := status.Code(err)
 	codeAttr := attribute.Int("rpc.grpc.status_code", int(code))
 	g.duration.Record(ctx, time.Since(started).Seconds(), metric.WithAttributes(method, codeAttr))
@@ -78,6 +80,10 @@ func (g *Gateway) RequestPosition(ctx context.Context, input model.PositionReque
 	span.RecordError(logging.SafeError{Cause: err})
 	// Either side can observe the deadline first.
 	switch {
+	case code == grpccodes.ResourceExhausted:
+		if values := metadata.Join(headers, trailers).Get("retry-after"); len(values) > 0 {
+			err = retry.WithRetryAfter(err, values[0])
+		}
 	case code == grpccodes.DeadlineExceeded:
 		err = errors.Join(err, context.DeadlineExceeded)
 	case code == grpccodes.Canceled && ctx.Err() == context.Canceled:

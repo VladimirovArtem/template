@@ -113,7 +113,7 @@ func TestConcurrentFinish(t *testing.T) {
 		go func() {
 			defer workers.Done()
 			at := startedAt.Add(time.Hour + time.Duration(i)*time.Microsecond)
-			finisher := finish.New(repo, tx, func() time.Time { return at }, testEvents, nil, nil)
+			finisher := finish.New(repo, tx, func() time.Time { return at }, testEvents, testOutbox, nil, nil)
 			ready.Done()
 			select {
 			case <-start:
@@ -158,5 +158,6 @@ func TestConcurrentFinish(t *testing.T) {
 		history[1].FromStatus == nil || *history[1].FromStatus != trip.StatusActive || history[1].ToStatus != trip.StatusCompleted {
 		t.Fatalf("concurrent finish history: %+v", history)
 	}
+	checkCompletionEvent(t, ctx, found)
 	t.Logf("concurrent finish: successes=%d, ErrCompleted=%d, completion history=1, finished_at=%s", successes, completed, found.FinishedAt.Format(time.RFC3339Nano))
 }

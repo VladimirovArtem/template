@@ -13,15 +13,17 @@ const (
 	dlqBatchMaxBytes     = 2 << 20
 )
 
-func NewClient(brokers []string, group, commandsTopic, dlqTopic string) (*kgo.Client, error) {
+func NewClient(ctx context.Context, brokers []string, group, commandsTopic, dlqTopic string) (*kgo.Client, error) {
 	resumeRevoked := func(_ context.Context, client *kgo.Client, partitions map[string][]int32) {
 		client.ResumeFetchPartitions(partitions)
 	}
 
 	return kgo.NewClient(
+		kgo.WithContext(ctx),
 		kgo.SeedBrokers(brokers...),
 		kgo.RequiredAcks(kgo.AllISRAcks()),
 		kgo.AllowIdempotentProduceCancellation(),
+		kgo.RecordRetries(0),
 		kgo.ProducerBatchMaxBytesFn(func(topic string) int32 {
 			if topic == dlqTopic {
 				return dlqBatchMaxBytes
@@ -60,6 +62,10 @@ func Produce(ctx context.Context, client recordProducer, record *kgo.Record) err
 
 	select {
 	case err := <-result:
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
 		return err
 	case <-ctx.Done():
 		return ctx.Err()

@@ -324,6 +324,9 @@ func staleFixtureOwner(t *testing.T) uuid.UUID {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		defer cancel()
+		if _, err := testPool.Exec(ctx, "DELETE FROM outbox_events WHERE aggregate_id IN (SELECT id FROM trips WHERE user_id=$1)", owner); err != nil {
+			t.Errorf("delete fixture events: %v", err)
+		}
 		if _, err := testPool.Exec(ctx, "DELETE FROM trips WHERE user_id = $1", owner); err != nil {
 			t.Errorf("delete stale trip fixtures: %v", err)
 		}

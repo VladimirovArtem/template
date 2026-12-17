@@ -18,6 +18,8 @@ func TestLoadKafka(t *testing.T) {
 		{"missing commands topic", "TRIP_COMMANDS_TOPIC", ""},
 		{"missing group", "CONSUMER_GROUP", ""},
 		{"same DLQ and commands topic", "TRIP_COMMANDS_DLQ_TOPIC", "trip.commands.v1"},
+		{"same events and commands topic", topicKey, " trip.commands.v1 "},
+		{"same events and DLQ topic", topicKey, "trip.commands.v1.dlq"},
 		{"zero timeout", timeoutKey, "0s"},
 		{"invalid timeout", timeoutKey, "soon"},
 	} {
@@ -47,33 +49,11 @@ func TestLoadKafka(t *testing.T) {
 	}
 }
 
-func TestLoadKafkaPublishBudget(t *testing.T) {
+func TestPublishTimeoutIndependentOfHTTP(t *testing.T) {
 	setConfigTestEnv(t)
-	t.Setenv("HTTP_WRITE_TIMEOUT", "10s")
-	t.Setenv("DATABASE_QUERY_TIMEOUT", "3s")
-
-	const budget = 7 * time.Second
-	for _, tt := range []struct {
-		name    string
-		timeout time.Duration
-		wantErr bool
-	}{
-		{"below budget", budget - time.Nanosecond, false},
-		{"equal to budget", budget, true},
-		{"above budget", budget + time.Nanosecond, true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Setenv("BROKER_PUBLISH_TIMEOUT", tt.timeout.String())
-			cfg, err := Load()
-			if tt.wantErr {
-				if err == nil || !strings.Contains(err.Error(), "BROKER_PUBLISH_TIMEOUT: must be less than HTTP_WRITE_TIMEOUT - DATABASE_QUERY_TIMEOUT (7s)") {
-					t.Fatalf("configuration error = %v, want publish budget error", err)
-				}
-				return
-			}
-			if err != nil || cfg.Kafka.PublishTimeout != tt.timeout {
-				t.Fatalf("publish timeout = %s, error = %v", cfg.Kafka.PublishTimeout, err)
-			}
-		})
+	t.Setenv("BROKER_PUBLISH_TIMEOUT", "11s")
+	cfg, err := Load()
+	if err != nil || cfg.Kafka.PublishTimeout != 11*time.Second {
+		t.Fatalf("publish timeout = %v, error %v", cfg.Kafka.PublishTimeout, err)
 	}
 }

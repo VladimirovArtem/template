@@ -10,9 +10,11 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -22,7 +24,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"go.uber.org/mock/gomock"
 
+	"github.com/VladimirovArtem/template/internal/config"
 	"github.com/VladimirovArtem/template/internal/domain/trip"
+	"github.com/VladimirovArtem/template/internal/infra/retry"
 	"github.com/VladimirovArtem/template/internal/logging"
 	"github.com/VladimirovArtem/template/internal/model"
 )
@@ -56,7 +60,11 @@ func newFixture(t *testing.T) fixture {
 		}
 	})
 	logger := slog.New(logging.Handler{Handler: slog.NewJSONHandler(f.logs, nil)})
-	consumer, err := New(f.client, f.creator, dlqTopic, time.Second, logger, traces, meters)
+	policy, err := retry.New(config.Retry{MaxAttempts: 3, Initial: time.Millisecond, Max: time.Second, Multiplier: 2}, logger, meters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := New(f.client, f.creator, dlqTopic, time.Second, logger, traces, meters, policy)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -226,8 +234,17 @@ func TestPollingPanicStopsConsumer(t *testing.T) {
 			return nil
 		}),
 	)
-	stop := f.consumer.Start(ctx)
+	stop, failures := f.consumer.Start(ctx)
 	defer stop(ctx)
+
+	select {
+	case err := <-failures:
+		if !errors.Is(err, logging.ErrPanic) {
+			t.Fatalf("expected sanitized polling error, got %v", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("polling failure was not reported")
+	}
 
 	select {
 	case <-left:
@@ -256,7 +273,7 @@ func TestKafkaCleanupPanicAfterPollingPanic(t *testing.T) {
 			panic(privateFault)
 		}),
 	)
-	stop := f.consumer.Start(ctx)
+	stop, _ := f.consumer.Start(ctx)
 	defer stop(ctx)
 
 	select {
@@ -291,10 +308,17 @@ func TestDLQFragmentsRequireEveryAcknowledgment(t *testing.T) {
 					ack(dlq, kerr.MessageTooLarge)
 				})
 
-			var payload bytes.Buffer
+			var (
+				payload  bytes.Buffer
+				lastSent bool
+			)
 
 			for index := range 2 {
-				call = f.client.EXPECT().Produce(gomock.Any(), gomock.Any(), gomock.Any()).After(call).Do(
+				attempts := 1
+				if index == 1 && tt.ack != nil {
+					attempts = 3
+				}
+				call = f.client.EXPECT().Produce(gomock.Any(), gomock.Any(), gomock.Any()).After(call).Times(attempts).Do(
 					func(_ context.Context, dlq *kgo.Record, ack func(*kgo.Record, error)) {
 						if dlq.Topic != dlqTopic || string(dlq.Key) != commandsTopic+"/2/18" || len(dlq.Value) > dlqFragmentSize {
 							t.Errorf("unexpected DLQ fragment destination or size at index %d", index)
@@ -307,7 +331,10 @@ func TestDLQFragmentsRequireEveryAcknowledgment(t *testing.T) {
 						if info["dlq.reason"] != "invalid_command" || info["dlq.fragment_index"] != strconv.Itoa(index) || info["dlq.fragment_count"] != "2" {
 							t.Errorf("unexpected DLQ fragment headers: %v", info)
 						}
-						payload.Write(dlq.Value)
+						if index == 0 || !lastSent {
+							payload.Write(dlq.Value)
+						}
+						lastSent = index == 1
 						if index == 1 {
 							ack(dlq, tt.ack)
 							return
@@ -369,18 +396,23 @@ func checkResults(t *testing.T, reader *sdkmetric.ManualReader, want map[string]
 	if err := reader.Collect(t.Context(), &data); err != nil {
 		t.Fatal(err)
 	}
-	if len(data.ScopeMetrics) != 1 || len(data.ScopeMetrics[0].Metrics) != 1 {
-		t.Fatalf("unexpected metrics: %v", data.ScopeMetrics)
+
+	var points []metricdata.DataPoint[int64]
+
+	for _, scope := range data.ScopeMetrics {
+		for _, item := range scope.Metrics {
+			if item.Name == "tripgo.commands.consumed" {
+				points = item.Data.(metricdata.Sum[int64]).DataPoints
+			}
+		}
 	}
-	item := data.ScopeMetrics[0].Metrics[0]
-	points := item.Data.(metricdata.Sum[int64]).DataPoints
 
 	got := make(map[string]int64, len(points))
 	for _, point := range points {
 		result, _ := point.Attributes.Value("result")
 		got[result.AsString()] = point.Value
 	}
-	if item.Name != "tripgo.commands.consumed" || !reflect.DeepEqual(got, want) {
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("commands consumed = %v, want %v", got, want)
 	}
 }
@@ -517,7 +549,7 @@ func TestShutdownDrainsOnlyActiveCommand(t *testing.T) {
 	})
 	f.client.EXPECT().CommitRecords(gomock.Any(), active).Return(nil)
 	f.client.EXPECT().AllowRebalance()
-	stop := f.consumer.Start(pollCtx)
+	stop, failures := f.consumer.Start(pollCtx)
 
 	var workCtx context.Context
 	select {
@@ -529,7 +561,84 @@ func TestShutdownDrainsOnlyActiveCommand(t *testing.T) {
 	live := workCtx.Err() == nil
 	close(release)
 	stop(ctx)
+
+	select {
+	case err := <-failures:
+		t.Fatalf("normal shutdown reported failure: %v", err)
+	default:
+	}
 	if !live {
 		t.Fatal("shutdown canceled a command that still had time to finish")
 	}
+}
+
+func TestCommandRetriesBeforeOffsetCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		input := model.CreateTripInput{UserID: uuid.New(), DriverID: uuid.New()}
+		id := uuid.New()
+		record := commandRecord(t, id, input, 0, 1)
+		start := time.Now()
+		gomock.InOrder(
+			f.creator.EXPECT().Execute(gomock.Any(), id, input).Return(false, &pgconn.PgError{Code: "40001"}),
+			f.creator.EXPECT().Execute(gomock.Any(), id, input).Return(false, context.DeadlineExceeded),
+			f.creator.EXPECT().Execute(gomock.Any(), id, input).Return(true, nil),
+			f.client.EXPECT().CommitRecords(gomock.Any(), record).Return(nil),
+		)
+		if err := f.consumer.consume(t.Context(), record); err != nil || time.Since(start) != 3*time.Millisecond {
+			t.Fatalf("consume after retries: %v, elapsed %s", err, time.Since(start))
+		}
+		checkResults(t, f.reader, map[string]int64{"duplicate": 1})
+	})
+}
+
+func TestCommandRetriesExhaustedBeforeDLQ(t *testing.T) {
+	f := newFixture(t)
+	input := model.CreateTripInput{UserID: uuid.New(), DriverID: uuid.New()}
+	id := uuid.New()
+	record := commandRecord(t, id, input, 0, 1)
+	gomock.InOrder(
+		f.creator.EXPECT().Execute(gomock.Any(), id, input).Times(3).Return(false, context.DeadlineExceeded),
+		f.client.EXPECT().Produce(gomock.Any(), gomock.Any(), gomock.Any()).Do(
+			func(_ context.Context, dlq *kgo.Record, ack func(*kgo.Record, error)) {
+				checkDLQ(t, dlq, record, "processing_error")
+				ack(dlq, nil)
+			}),
+		f.client.EXPECT().CommitRecords(gomock.Any(), record).Return(nil),
+	)
+	if err := f.consumer.consume(t.Context(), record); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDLQRetriesBeforeOffsetCommit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := newFixture(t)
+		record := &kgo.Record{Topic: commandsTopic, Offset: 9, Value: []byte("{")}
+		start := time.Now()
+
+		var first *kgo.Record
+		calls := f.client.EXPECT().Produce(gomock.Any(), gomock.Any(), gomock.Any()).Times(2).Do(
+			func(ctx context.Context, dlq *kgo.Record, ack func(*kgo.Record, error)) {
+				checkDLQ(t, dlq, record, "invalid_command")
+				if first == nil {
+					first = dlq
+					ack(dlq, kerr.NotEnoughReplicas)
+
+					return
+				}
+				deadline, ok := ctx.Deadline()
+				if !ok || !deadline.Equal(start.Add(time.Second)) || time.Since(start) != time.Millisecond {
+					t.Fatal("retry did not keep original deadline or backoff")
+				}
+				if first == dlq || !reflect.DeepEqual(first.Headers, dlq.Headers) {
+					t.Fatal("retry must use a separate record with unchanged headers")
+				}
+				ack(dlq, nil)
+			})
+		f.client.EXPECT().CommitRecords(gomock.Any(), record).After(calls).Return(nil)
+		if err := f.consumer.consume(t.Context(), record); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

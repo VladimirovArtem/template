@@ -12,7 +12,11 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-var ErrPanic = errors.New("request panic")
+var (
+	ErrPanic       = errors.New("request panic")
+	ErrPushOpen    = errors.New("push circuit open")
+	ErrPushLimited = errors.New("push rate limit exceeded")
+)
 
 func ErrorType(err error) string {
 	if err == nil || errors.Is(err, sql.ErrNoRows) {
@@ -30,6 +34,10 @@ func ErrorType(err error) string {
 		return code.String()
 	}
 	switch {
+	case errors.Is(err, ErrPushOpen):
+		return "circuit_open"
+	case errors.Is(err, ErrPushLimited):
+		return "rate_limited"
 	case errors.Is(err, ErrPanic):
 		return "panic"
 	case errors.Is(err, context.DeadlineExceeded):
@@ -86,6 +94,10 @@ func (e SafeError) Error() string {
 		return "connection failed"
 	case "unexpected_eof":
 		return "connection closed unexpectedly"
+	case "circuit_open":
+		return ErrPushOpen.Error()
+	case "rate_limited":
+		return ErrPushLimited.Error()
 	case "panic":
 		return "request panicked"
 	case "unexpected_error":

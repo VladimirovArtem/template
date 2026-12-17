@@ -3,14 +3,67 @@ package positionstream
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
+	"go.uber.org/mock/gomock"
 
 	"github.com/VladimirovArtem/template/internal/domain/trip"
+	"github.com/VladimirovArtem/template/internal/model"
 )
+
+func TestSharedRegistryResumesAfterReadFailure(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader := NewMocksource(gomock.NewController(t))
+		registry := NewShared(reader)
+		stop := registry.Start(t.Context(), slog.New(slog.DiscardHandler))
+		defer stop()
+		time.Sleep(950 * time.Millisecond) // No queries without subscribers.
+		id := uuid.New()
+		start := []model.PositionCursor{{TripID: id, After: 3}}
+		end := []model.PositionCursor{{TripID: id, After: 3 + bufferSize}}
+		points := make([]trip.Position, bufferSize)
+		for i := range points {
+			points[i] = trip.Position{TripID: id, ID: int64(i) + 4}
+		}
+		gomock.InOrder(
+			reader.EXPECT().LatestPositionID(t.Context(), id).Return(int64(3), nil),
+			reader.EXPECT().PositionChanges(gomock.Any(), start, bufferSize).Return(nil, context.DeadlineExceeded),
+			reader.EXPECT().PositionChanges(gomock.Any(), start, bufferSize).
+				Return([]model.PositionBatch{{TripID: id, Positions: points, Completed: true}}, nil),
+			reader.EXPECT().PositionChanges(gomock.Any(), end, bufferSize).
+				Return([]model.PositionBatch{{TripID: id, Completed: true}}, nil),
+		)
+		sub, err := registry.Subscribe(t.Context(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registry.CloseTrip(id)
+		synctest.Wait()
+		select {
+		case <-sub.Done():
+			t.Fatal("closed subscription before the failed read was retried")
+		default:
+		}
+		time.Sleep(100 * time.Millisecond)
+		synctest.Wait()
+		for _, want := range points {
+			if got := <-sub.Updates(); got != want {
+				t.Fatalf("got %+v, want %+v", got, want)
+			}
+		}
+		if _, open := <-sub.Updates(); open || sub.Err() != nil {
+			t.Fatalf("expected clean end of stream, got %v", sub.Err())
+		}
+		registry.Close()
+		if _, err := registry.Subscribe(t.Context(), id); !errors.Is(err, ErrClosed) {
+			t.Fatalf("subscribe during shutdown: %v", err)
+		}
+	})
+}
 
 func TestLockTripCancelsWaitingAndReleasesEntry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
@@ -63,7 +116,9 @@ func TestRegistryRemovesClosedSubscriptions(t *testing.T) {
 	t.Parallel()
 	registry := New()
 	id, otherID := uuid.New(), uuid.New()
-	slow, fast, other := registry.Subscribe(id), registry.Subscribe(id), registry.Subscribe(otherID)
+	slow, _ := registry.Subscribe(t.Context(), id)
+	fast, _ := registry.Subscribe(t.Context(), id)
+	other, _ := registry.Subscribe(t.Context(), otherID)
 	for i := 0; i <= cap(slow.Updates()); i++ {
 		point := trip.Position{ID: int64(i + 1), TripID: id}
 		registry.Publish(point)
@@ -97,7 +152,7 @@ func TestRegistryRemovesClosedSubscriptions(t *testing.T) {
 	default:
 		t.Fatal("registry did not close the remaining subscription")
 	}
-	if len(registry.trips) != 0 || registry.Subscribe(id) != nil {
+	if _, err := registry.Subscribe(t.Context(), id); len(registry.trips) != 0 || !errors.Is(err, ErrClosed) {
 		t.Fatal("closed registry kept or accepted a subscription")
 	}
 }

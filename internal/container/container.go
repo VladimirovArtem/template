@@ -37,15 +37,18 @@ import (
 	gethandler "github.com/VladimirovArtem/template/internal/http/trip/get"
 	"github.com/VladimirovArtem/template/internal/infra/kafka"
 	"github.com/VladimirovArtem/template/internal/infra/postgres/transaction"
+	"github.com/VladimirovArtem/template/internal/infra/retry"
 	"github.com/VladimirovArtem/template/internal/infra/telemetry"
 	"github.com/VladimirovArtem/template/internal/logging"
 	"github.com/VladimirovArtem/template/internal/positionstream"
+	outboxrepo "github.com/VladimirovArtem/template/internal/repository/outbox"
 	triprepo "github.com/VladimirovArtem/template/internal/repository/trip"
 	positioncreate "github.com/VladimirovArtem/template/internal/usecase/position/create"
 	positionlist "github.com/VladimirovArtem/template/internal/usecase/position/list"
 	"github.com/VladimirovArtem/template/internal/usecase/trip/create"
 	"github.com/VladimirovArtem/template/internal/usecase/trip/finish"
 	"github.com/VladimirovArtem/template/internal/usecase/trip/get"
+	"github.com/VladimirovArtem/template/internal/worker/outbox"
 	"github.com/VladimirovArtem/template/internal/worker/positions"
 )
 
@@ -60,10 +63,14 @@ type Container struct {
 	telemetry          telemetryShutdown
 	positions          positionWorker
 	subscriptions      *positionstream.Registry
+	stopSubscriptions  func()
 	push               pushClient
 	kafka              kafkaClient
-	commands           *tripcommands.Consumer
+	cancelKafka        context.CancelFunc
+	commands           commandConsumer
 	stopCommands       func(context.Context)
+	outbox             *outbox.Worker
+	stopOutbox         func()
 	shutdownOnce       sync.Once
 	shutdownDone       chan struct{}
 	shutdownErr        error
@@ -83,7 +90,6 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (_ *Contai
 		logger:          logger,
 		shutdownTimeout: cfg.ShutdownTimeout,
 		telemetry:       providers,
-		subscriptions:   positionstream.New(),
 		server: &http.Server{
 			Addr:              cfg.HTTPAddr,
 			ReadTimeout:       cfg.ReadTimeout,
@@ -113,6 +119,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (_ *Contai
 	}
 	c.pool = pool
 	repo := triprepo.New(pool, cfg.QueryTimeout)
+	c.subscriptions = positionstream.NewShared(repo)
 	tx := transaction.New(pool, cfg.QueryTimeout, logger)
 	trips, err := telemetry.NewTrips(providers.Metrics, logger)
 	if err != nil {
@@ -130,7 +137,15 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (_ *Contai
 		return nil, fmt.Errorf("initialize push gateway: %w", err)
 	}
 	c.push = pushGateway
-	positionPool, err := positions.New(pushGateway, repo, cfg.Positions.Workers, cfg.Positions.QueueSize, cfg.Positions.RequestTimeout,
+	retries, err := retry.New(cfg.Retry, logger, providers.Metrics)
+	if err != nil {
+		return nil, err
+	}
+	protected, err := push.Protect(pushGateway, cfg.PushLimits, retries, providers.Metrics, repo.StillStale)
+	if err != nil {
+		return nil, err
+	}
+	positionPool, err := positions.New(protected, repo, cfg.Positions.Workers, cfg.Positions.QueueSize, cfg.Positions.RequestTimeout,
 		logger, positionEvents, providers.Traces.Tracer("tripgo/positions"))
 	if err != nil {
 		return nil, err
@@ -147,16 +162,19 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (_ *Contai
 	if err := telemetry.RegisterPositionState(providers.Metrics, positionPool); err != nil {
 		return nil, err
 	}
-	broker, err := kafka.NewClient(cfg.Kafka.Brokers, cfg.Kafka.ConsumerGroup, cfg.Kafka.CommandsTopic, cfg.Kafka.DLQTopic)
+	kafkaCtx, cancelKafka := context.WithCancel(context.WithoutCancel(ctx))
+	broker, err := kafka.NewClient(kafkaCtx, cfg.Kafka.Brokers, cfg.Kafka.ConsumerGroup, cfg.Kafka.CommandsTopic, cfg.Kafka.DLQTopic)
 	if err != nil {
+		cancelKafka()
 		return nil, fmt.Errorf("initialize Kafka client: %w", err)
 	}
 	c.kafka = broker
+	c.cancelKafka = cancelKafka
 	if err := kafka.RegisterConsumerLag(providers.Metrics, broker, cfg.Kafka.ConsumerGroup, cfg.Kafka.CommandsTopic,
 		cfg.Kafka.PublishTimeout, logger); err != nil {
 		return nil, fmt.Errorf("register Kafka consumer lag: %w", err)
 	}
-	publisher, err := kafka.NewPublisher(broker, cfg.Kafka.EventsTopic, cfg.Kafka.PublishTimeout, logger, providers.Traces, providers.Metrics)
+	publisher, err := kafka.NewPublisher(broker, cfg.Kafka.EventsTopic, cfg.Kafka.PublishTimeout, providers.Traces, providers.Metrics)
 	if err != nil {
 		return nil, fmt.Errorf("initialize trip event publisher: %w", err)
 	}
@@ -167,12 +185,18 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (_ *Contai
 	}
 	createTrip := create.New(repo, tx, uuid.New, time.Now, trips)
 	c.commands, err = tripcommands.New(broker, create.NewCommands(createTrip, repo), cfg.Kafka.DLQTopic,
-		cfg.Kafka.PublishTimeout, logger, providers.Traces, providers.Metrics)
+		cfg.Kafka.PublishTimeout, logger, providers.Traces, providers.Metrics, retries)
 	if err != nil {
 		return nil, err
 	}
 	getTrip := get.New(repo)
-	finishTrip := finish.New(repo, tx, time.Now, trips, publisher, c.subscriptions)
+	events := outboxrepo.New(pool, cfg.QueryTimeout)
+	deliveryTx := transaction.New(pool, cfg.QueryTimeout+cfg.Kafka.PublishTimeout, logger)
+	c.outbox, err = outbox.New(events, deliveryTx, publisher, retries, cfg.Outbox, logger, providers.Metrics)
+	if err != nil {
+		return nil, fmt.Errorf("initialize outbox: %w", err)
+	}
+	finishTrip := finish.New(repo, tx, time.Now, trips, events, c.subscriptions, positionPool)
 	addPosition := positioncreate.New(repo, tx, time.Now, positionPool, positionEvents, c.subscriptions)
 	listPositions := positionlist.New(repo)
 	c.server.Handler, err = transport.NewRouter(
