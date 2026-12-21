@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/VladimirovArtem/template/internal/infra/kafka"
+	"github.com/VladimirovArtem/template/internal/infra/retry"
 	"github.com/VladimirovArtem/template/internal/logging"
 )
 
@@ -23,6 +24,7 @@ const (
 )
 
 type Consumer struct {
+	retries  *retry.Policy
 	client   client
 	creator  tripCreator
 	dlqTopic string
@@ -33,7 +35,7 @@ type Consumer struct {
 }
 
 func New(client client, creator tripCreator, dlqTopic string, timeout time.Duration, logger *slog.Logger,
-	traces trace.TracerProvider, meters metric.MeterProvider,
+	traces trace.TracerProvider, meters metric.MeterProvider, retries *retry.Policy,
 ) (*Consumer, error) {
 	const scope = "tripgo/tripcommands"
 	consumed, err := meters.Meter(scope).Int64Counter("tripgo.commands.consumed", metric.WithUnit("{command}"))
@@ -42,24 +44,28 @@ func New(client client, creator tripCreator, dlqTopic string, timeout time.Durat
 	}
 
 	return &Consumer{
-		client: client, creator: creator, dlqTopic: dlqTopic, timeout: timeout,
+		retries: retries, client: client, creator: creator, dlqTopic: dlqTopic, timeout: timeout,
 		logger: logger, tracer: traces.Tracer(scope), consumed: consumed,
 	}, nil
 }
 
-// Start polls until the service stops. Its shutdown function drains active commands.
-func (c *Consumer) Start(ctx context.Context) func(context.Context) {
+// Start reports unexpected termination. The stop function drains active commands.
+func (c *Consumer) Start(ctx context.Context) (func(context.Context), <-chan error) {
 	pollCtx, stopPolling := context.WithCancel(ctx)
 	workCtx, abort := context.WithCancel(context.WithoutCancel(ctx))
 	done := make(chan struct{})
+	failures := make(chan error, 1)
 	go func() {
 		defer close(done)
 		defer stopPolling()
 		defer abort()
-		defer c.recoverPolling(workCtx)
+		defer c.recoverPolling(workCtx, failures)
 
 		retryAt := make(map[partition]time.Time)
 		for pollCtx.Err() == nil && c.poll(pollCtx, workCtx, retryAt) {
+		}
+		if pollCtx.Err() == nil {
+			failures <- kgo.ErrClientClosed
 		}
 	}()
 
@@ -68,14 +74,15 @@ func (c *Consumer) Start(ctx context.Context) func(context.Context) {
 		force := context.AfterFunc(shutdownCtx, abort)
 		defer force()
 		<-done
-	}
+	}, failures
 }
 
-func (c *Consumer) recoverPolling(ctx context.Context) {
+func (c *Consumer) recoverPolling(ctx context.Context, failures chan<- error) {
 	if recover() == nil {
 		return
 	}
 
+	failures <- logging.ErrPanic
 	attrs := append(logging.ErrorAttrs(logging.ErrPanic), slog.String("stack", string(debug.Stack())))
 	c.logger.LogAttrs(ctx, slog.LevelError, "Kafka consumer stopped after panic", attrs...)
 	leaveCtx, cancel := context.WithTimeout(ctx, c.timeout)

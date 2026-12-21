@@ -2,6 +2,7 @@ package finish_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
@@ -30,6 +31,7 @@ func TestExecute(t *testing.T) {
 		getErr     error
 		finishErr  error
 		historyErr error
+		eventErr   error
 		beginErr   error
 		endErr     error
 		wantErr    error
@@ -42,6 +44,7 @@ func TestExecute(t *testing.T) {
 		{name: "concurrent completion", finishErr: fmt.Errorf("update: %w", trip.ErrCompleted), wantErr: trip.ErrCompleted},
 		{name: "trip disappeared", finishErr: trip.ErrNotFound, wantErr: trip.ErrNotFound},
 		{name: "history error", historyErr: historyErr, wantErr: historyErr},
+		{name: "outbox error", eventErr: writeErr, wantErr: writeErr},
 		{name: "transaction start error", beginErr: txErr, wantErr: txErr},
 		{name: "transaction completion error", endErr: txErr, wantErr: txErr},
 	} {
@@ -50,8 +53,9 @@ func TestExecute(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			repo, tx := NewMocktripRepository(ctrl), NewMocktxManager(ctrl)
 			observer := NewMocktripObserver(ctrl)
-			publisher := NewMockcompletionPublisher(ctrl)
+			events := NewMockeventWriter(ctrl)
 			subscriptions := NewMockpositionSubscriptions(ctrl)
+			requests := NewMockpositionRequests(ctrl)
 			ctx := t.Context()
 			txCtx := context.WithValue(ctx, transactionContextKey{}, t.Name())
 			now := time.Date(2026, time.November, 1, 12, 0, 0, 0, time.FixedZone("MSK", 3*60*60))
@@ -92,6 +96,9 @@ func TestExecute(t *testing.T) {
 					if wantCallbackErr == nil {
 						wantCallbackErr = tt.historyErr
 					}
+					if wantCallbackErr == nil {
+						wantCallbackErr = tt.eventErr
+					}
 					if !errors.Is(callbackErr, wantCallbackErr) {
 						t.Fatalf("callback error = %v, want %v", callbackErr, wantCallbackErr)
 					}
@@ -106,26 +113,35 @@ func TestExecute(t *testing.T) {
 					update := repo.EXPECT().Finish(gomock.Eq(txCtx), expectedSave).After(read).Return(saved, tt.finishErr)
 					if tt.finishErr == nil {
 						from := trip.StatusActive
-						repo.EXPECT().AddHistory(gomock.Eq(txCtx), model.TripHistory{
+						history := repo.EXPECT().AddHistory(gomock.Eq(txCtx), model.TripHistory{
 							TripID: current.ID, FromStatus: &from, ToStatus: trip.StatusCompleted,
 						}).After(update).Return(tt.historyErr)
+						if tt.historyErr == nil {
+							events.EXPECT().InsertEvent(txCtx, gomock.Any()).After(history).DoAndReturn(func(_ context.Context, e model.OutboxEvent) error {
+								var body model.TripCompletedEvent
+								if err := json.Unmarshal(e.Payload, &body); err != nil || body.EventID != e.ID || body.TripID != saved.ID || !body.FinishedAt.Equal(savedAt) || committed || unlocked {
+									t.Error("wrong outbox event or transaction order")
+								}
+								return tt.eventErr
+							})
+						}
 					}
 				}
 			}
 			if tt.wantErr == nil {
+				requests.EXPECT().Cancel(ctx, current.ID).Do(func(context.Context, uuid.UUID) {
+					if !committed || unlocked {
+						t.Error("position request must be canceled after commit while the trip is locked")
+					}
+				})
 				observer.EXPECT().Completed(gomock.Eq(ctx), current.ID)
-				closed := subscriptions.EXPECT().CloseTrip(current.ID).Do(func(uuid.UUID) {
+				subscriptions.EXPECT().CloseTrip(current.ID).Do(func(uuid.UUID) {
 					if !committed || unlocked {
 						t.Error("subscriptions must close after commit while the trip is locked")
 					}
 				})
-				publisher.EXPECT().PublishCompleted(gomock.Eq(ctx), saved).After(closed).Do(func(context.Context, trip.Trip) {
-					if !committed || !unlocked {
-						t.Error("Kafka publication must follow commit and lock release")
-					}
-				})
 			}
-			got, err := finish.New(repo, tx, func() time.Time { return now }, observer, publisher, subscriptions).Execute(ctx, current.ID)
+			got, err := finish.New(repo, tx, func() time.Time { return now }, observer, events, subscriptions, requests).Execute(ctx, current.ID)
 			if !unlocked {
 				t.Error("trip lock was not released")
 			}
@@ -140,5 +156,25 @@ func TestExecute(t *testing.T) {
 				t.Fatalf("Execute() = %+v, want %+v", got, want)
 			}
 		})
+	}
+}
+
+func TestFinishRejectsMissingFinishTime(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	repo, tx := NewMocktripRepository(ctrl), NewMocktxManager(ctrl)
+	active := trip.Trip{ID: uuid.New(), Status: trip.StatusActive}
+	tx.EXPECT().Do(gomock.Any(), gomock.Any()).DoAndReturn(func(ctx context.Context, fn func(context.Context) error) error {
+		err := fn(ctx)
+		if err == nil {
+			t.Fatal("expected rollback when event cannot be created")
+		}
+		return err
+	})
+	repo.EXPECT().Get(t.Context(), active.ID).Return(active, nil)
+	repo.EXPECT().Finish(t.Context(), gomock.Any()).Return(trip.Trip{ID: active.ID, Status: trip.StatusCompleted}, nil)
+	repo.EXPECT().AddHistory(t.Context(), gomock.Any()).Return(nil)
+	uc := finish.New(repo, tx, time.Now, NewMocktripObserver(ctrl), NewMockeventWriter(ctrl), nil, nil)
+	if _, err := uc.Execute(t.Context(), active.ID); err == nil {
+		t.Fatal("missing finish time was accepted")
 	}
 }

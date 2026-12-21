@@ -4,6 +4,10 @@ package container
 
 import "context"
 
+type commandConsumer interface {
+	Start(context.Context) (func(context.Context), <-chan error)
+}
+
 type positionWorker interface {
 	Start(context.Context) error
 	Shutdown(context.Context) error

@@ -26,6 +26,8 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/VladimirovArtem/template/api"
 	"github.com/VladimirovArtem/template/internal/config"
@@ -43,6 +45,7 @@ import (
 	finishhandler "github.com/VladimirovArtem/template/internal/http/trip/finish"
 	gethandler "github.com/VladimirovArtem/template/internal/http/trip/get"
 	"github.com/VladimirovArtem/template/internal/infra/postgres/transaction"
+	"github.com/VladimirovArtem/template/internal/infra/retry"
 	"github.com/VladimirovArtem/template/internal/infra/telemetry"
 	"github.com/VladimirovArtem/template/internal/model"
 	repository "github.com/VladimirovArtem/template/internal/repository/trip"
@@ -204,7 +207,7 @@ func TestPositionsRuntimeWithPostgres(t *testing.T) {
 		t.Fatal(err)
 	}
 	router, err := transport.NewRouter(createhandler.New(create.New(repo, tx, uuid.New, time.Now, testEvents), writer), gethandler.New(get.New(repo), writer),
-		finishhandler.New(finish.New(repo, tx, time.Now, testEvents, nil, nil), writer), positioncreatehandler.New(positioncreate.New(repo, tx, func() time.Time { return at }, requests, events, nil), writer),
+		finishhandler.New(finish.New(repo, tx, time.Now, testEvents, testOutbox, nil, nil), writer), positioncreatehandler.New(positioncreate.New(repo, tx, func() time.Time { return at }, requests, events, nil), writer),
 		positionlisthandler.New(positionlist.New(repo), writer), health.New(pool, queryTimeout, writer), writer, instrumentation)
 	if err != nil {
 		t.Fatal(err)
@@ -249,6 +252,55 @@ func TestPositionsRuntimeWithPostgres(t *testing.T) {
 	t.Log("real PostgreSQL → scanner → priority queue → gRPC Push: 2 queued, 1 saved+cancelled, 1 actual Push; scan SQL child and worker span link verified")
 }
 
+func TestPushRetryAfterRemoteFinish(t *testing.T) {
+	ctx := testContext(t)
+	repo, tx, created := positionFixture(t)
+	var calls atomic.Int32
+	addr := startRuntimePushServer(t, func(ctx context.Context, _ *pushv1.SendPushRequest) (*pushv1.SendPushResponse, error) {
+		if calls.Add(1) == 1 {
+			// A different replica has no access to the first replica's request queue.
+			if _, err := finish.New(repo, tx, time.Now, testEvents, testOutbox, nil, nil).Execute(ctx, created.ID); err != nil {
+				t.Error(err)
+			}
+		}
+		return nil, status.Error(codes.Unavailable, "temporary failure")
+	})
+	logger := slog.New(slog.DiscardHandler)
+	meters, traces := metricnoop.NewMeterProvider(), tracenoop.NewTracerProvider()
+	gateway, err := push.New(addr, queryTimeout, traces, meters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = gateway.Close() }()
+	policy, err := retry.New(config.Retry{MaxAttempts: 3, Initial: time.Millisecond, Max: time.Second, Multiplier: 2}, logger, meters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limits := config.PushLimits{RPS: 20, Burst: 40, Failures: 5, OpenTimeout: time.Second, Successes: 2}
+	protected, err := push.Protect(gateway, limits, policy, meters, repo.StillStale)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observer, err := telemetry.NewPositions(meters)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool, err := positions.New(protected, repo, 1, 2, queryTimeout, logger, observer, traces.Tracer("integration"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	pool.Put(ctx, model.StaleTrip{ID: created.ID, DriverID: created.DriverID, ReferenceAt: created.StartedAt})
+	if err := pool.Shutdown(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("got %d Push calls, want only the call before completion", calls.Load())
+	}
+}
+
 func TestPoolSkipsTripsChangedAfterScan(t *testing.T) {
 	ctx := testContext(t)
 	now := time.Now().UTC().Truncate(time.Microsecond)
@@ -285,7 +337,7 @@ func TestPoolSkipsTripsChangedAfterScan(t *testing.T) {
 	if _, err := save.Execute(ctx, model.CreatePositionInput{TripID: batch[0].ID, RecordedAt: now}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := finish.New(repo, tx, time.Now, testEvents, nil, nil).Execute(ctx, batch[1].ID); err != nil {
+	if _, err := finish.New(repo, tx, time.Now, testEvents, testOutbox, nil, nil).Execute(ctx, batch[1].ID); err != nil {
 		t.Fatal(err)
 	}
 	for _, candidate := range batch {
@@ -417,7 +469,10 @@ func TestContainerInitializationAndOccupiedPortWithPostgres(t *testing.T) {
 	dbConfig := testPool.Config().Copy()
 	dbConfig.ConnConfig.ConnectTimeout = time.Second
 	cfg := config.Config{
-		HTTPAddr: listener.Addr().String(), GRPCAddr: "127.0.0.1:0", ShutdownTimeout: queryTimeout,
+		Retry:      config.Retry{MaxAttempts: 3, Initial: 100 * time.Millisecond, Multiplier: 2, Max: 2 * time.Second},
+		Outbox:     config.Outbox{PollInterval: time.Second, BatchSize: 100},
+		PushLimits: config.PushLimits{RPS: 20, Burst: 40, Failures: 5, Successes: 2, OpenTimeout: 10 * time.Second},
+		HTTPAddr:   listener.Addr().String(), GRPCAddr: "127.0.0.1:0", ShutdownTimeout: queryTimeout,
 		ReadTimeout: queryTimeout, ReadHeaderTimeout: time.Second, WriteTimeout: 2 * queryTimeout, IdleTimeout: queryTimeout, QueryTimeout: queryTimeout, Pool: dbConfig,
 		Telemetry: config.Telemetry{ServiceName: "trip-service", Endpoint: collector.URL, Protocol: "http/protobuf", ResourceAttributes: "service.namespace=tripgo,deployment.environment=local", Sampler: "always_on"},
 		Positions: config.Positions{CheckInterval: time.Hour, StaleAfter: time.Minute, RequestTimeout: time.Second, Workers: 1, QueueSize: 10, ScanBatchSize: 100, PushGRPCAddr: pushAddr},

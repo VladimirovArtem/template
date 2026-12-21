@@ -9,12 +9,10 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/twmb/franz-go/pkg/kgo"
 	metricnoop "go.opentelemetry.io/otel/metric/noop"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 	"go.uber.org/mock/gomock"
@@ -29,26 +27,13 @@ import (
 	grpcfinish "github.com/VladimirovArtem/template/internal/grpc/trip/finish"
 	"github.com/VladimirovArtem/template/internal/http/response"
 	httpfinish "github.com/VladimirovArtem/template/internal/http/trip/finish"
-	"github.com/VladimirovArtem/template/internal/infra/kafka"
 	"github.com/VladimirovArtem/template/internal/infra/telemetry"
 	"github.com/VladimirovArtem/template/internal/usecase/trip/finish"
 )
 
-func TestFinishSucceedsWhenKafkaUnavailable(t *testing.T) {
-	broker, err := kgo.NewClient(kgo.SeedBrokers("broker.invalid:9092"), kgo.Dialer(func(context.Context, string, string) (net.Conn, error) {
-		return nil, errors.New("broker refused connection")
-	}))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(broker.Close)
+func TestFinishWritesEventWithoutKafka(t *testing.T) {
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewJSONHandler(&logs, nil))
-	publisher, err := kafka.NewPublisher(broker, "trip.events.v1", 50*time.Millisecond, logger,
-		tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider())
-	if err != nil {
-		t.Fatal(err)
-	}
 	observer, err := telemetry.NewTrips(metricnoop.NewMeterProvider(), logger)
 	if err != nil {
 		t.Fatal(err)
@@ -67,7 +52,8 @@ func TestFinishSucceedsWhenKafkaUnavailable(t *testing.T) {
 			repo.EXPECT().Get(gomock.Any(), active.ID).Return(active, nil)
 			repo.EXPECT().Finish(gomock.Any(), expected).Return(expected, nil)
 			repo.EXPECT().AddHistory(gomock.Any(), gomock.Any()).Return(nil)
-			usecase := finish.New(repo, tx, func() time.Time { return at }, observer, publisher, nil)
+			repo.EXPECT().InsertEvent(gomock.Any(), gomock.Any()).Return(nil)
+			usecase := finish.New(repo, tx, func() time.Time { return at }, observer, repo, nil, nil)
 			if transport == "grpc" {
 				checkGRPCFinish(t, usecase, active.ID)
 				return
@@ -79,9 +65,6 @@ func TestFinishSucceedsWhenKafkaUnavailable(t *testing.T) {
 				t.Fatalf("HTTP finish status = %d, want 200", recorder.Code)
 			}
 		})
-	}
-	if strings.Count(logs.String(), "trip event publish failed") != 2 || strings.Count(logs.String(), "\"level\":\"ERROR\"") != 2 {
-		t.Fatalf("expected one publish error per finish request: %s", &logs)
 	}
 }
 

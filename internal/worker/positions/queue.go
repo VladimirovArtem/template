@@ -26,8 +26,6 @@ type PutResult struct {
 	Evicted *model.StaleTrip
 }
 
-var errPositionSaved = errors.New("position saved")
-
 type activeRequest struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
@@ -103,8 +101,8 @@ func (q *queue) cancel(id uuid.UUID) bool {
 	if !ok || q.stopped || request.ctx.Err() != nil {
 		return false
 	}
-	request.cancel(errPositionSaved)
-	return errors.Is(context.Cause(request.ctx), errPositionSaved)
+	request.cancel(model.ErrPositionRequestObsolete)
+	return errors.Is(context.Cause(request.ctx), model.ErrPositionRequestObsolete)
 }
 
 func (q *queue) take(ctx context.Context) (task, bool) {
@@ -132,7 +130,7 @@ func (q *queue) complete(id uuid.UUID) bool {
 	}
 	delete(q.inFlight, id)
 	request.cancel(nil)
-	return errors.Is(context.Cause(request.ctx), errPositionSaved)
+	return errors.Is(context.Cause(request.ctx), model.ErrPositionRequestObsolete)
 }
 
 func (q *queue) close() {

@@ -161,40 +161,42 @@ func (mr *MocktripObserverMockRecorder) Completed(arg0, arg1 any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Completed", reflect.TypeOf((*MocktripObserver)(nil).Completed), arg0, arg1)
 }
 
-// MockcompletionPublisher is a mock of completionPublisher interface.
-type MockcompletionPublisher struct {
+// MockeventWriter is a mock of eventWriter interface.
+type MockeventWriter struct {
 	ctrl     *gomock.Controller
-	recorder *MockcompletionPublisherMockRecorder
+	recorder *MockeventWriterMockRecorder
 	isgomock struct{}
 }
 
-// MockcompletionPublisherMockRecorder is the mock recorder for MockcompletionPublisher.
-type MockcompletionPublisherMockRecorder struct {
-	mock *MockcompletionPublisher
+// MockeventWriterMockRecorder is the mock recorder for MockeventWriter.
+type MockeventWriterMockRecorder struct {
+	mock *MockeventWriter
 }
 
-// NewMockcompletionPublisher creates a new mock instance.
-func NewMockcompletionPublisher(ctrl *gomock.Controller) *MockcompletionPublisher {
-	mock := &MockcompletionPublisher{ctrl: ctrl}
-	mock.recorder = &MockcompletionPublisherMockRecorder{mock}
+// NewMockeventWriter creates a new mock instance.
+func NewMockeventWriter(ctrl *gomock.Controller) *MockeventWriter {
+	mock := &MockeventWriter{ctrl: ctrl}
+	mock.recorder = &MockeventWriterMockRecorder{mock}
 	return mock
 }
 
 // EXPECT returns an object that allows the caller to indicate expected use.
-func (m *MockcompletionPublisher) EXPECT() *MockcompletionPublisherMockRecorder {
+func (m *MockeventWriter) EXPECT() *MockeventWriterMockRecorder {
 	return m.recorder
 }
 
-// PublishCompleted mocks base method.
-func (m *MockcompletionPublisher) PublishCompleted(arg0 context.Context, arg1 trip.Trip) {
+// InsertEvent mocks base method.
+func (m *MockeventWriter) InsertEvent(arg0 context.Context, arg1 model.OutboxEvent) error {
 	m.ctrl.T.Helper()
-	m.ctrl.Call(m, "PublishCompleted", arg0, arg1)
+	ret := m.ctrl.Call(m, "InsertEvent", arg0, arg1)
+	ret0, _ := ret[0].(error)
+	return ret0
 }
 
-// PublishCompleted indicates an expected call of PublishCompleted.
-func (mr *MockcompletionPublisherMockRecorder) PublishCompleted(arg0, arg1 any) *gomock.Call {
+// InsertEvent indicates an expected call of InsertEvent.
+func (mr *MockeventWriterMockRecorder) InsertEvent(arg0, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
-	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "PublishCompleted", reflect.TypeOf((*MockcompletionPublisher)(nil).PublishCompleted), arg0, arg1)
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "InsertEvent", reflect.TypeOf((*MockeventWriter)(nil).InsertEvent), arg0, arg1)
 }
 
 // MockpositionSubscriptions is a mock of positionSubscriptions interface.
@@ -246,4 +248,42 @@ func (m *MockpositionSubscriptions) LockTrip(arg0 context.Context, arg1 uuid.UUI
 func (mr *MockpositionSubscriptionsMockRecorder) LockTrip(arg0, arg1 any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "LockTrip", reflect.TypeOf((*MockpositionSubscriptions)(nil).LockTrip), arg0, arg1)
+}
+
+// MockpositionRequests is a mock of positionRequests interface.
+type MockpositionRequests struct {
+	ctrl     *gomock.Controller
+	recorder *MockpositionRequestsMockRecorder
+	isgomock struct{}
+}
+
+// MockpositionRequestsMockRecorder is the mock recorder for MockpositionRequests.
+type MockpositionRequestsMockRecorder struct {
+	mock *MockpositionRequests
+}
+
+// NewMockpositionRequests creates a new mock instance.
+func NewMockpositionRequests(ctrl *gomock.Controller) *MockpositionRequests {
+	mock := &MockpositionRequests{ctrl: ctrl}
+	mock.recorder = &MockpositionRequestsMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockpositionRequests) EXPECT() *MockpositionRequestsMockRecorder {
+	return m.recorder
+}
+
+// Cancel mocks base method.
+func (m *MockpositionRequests) Cancel(arg0 context.Context, arg1 uuid.UUID) bool {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Cancel", arg0, arg1)
+	ret0, _ := ret[0].(bool)
+	return ret0
+}
+
+// Cancel indicates an expected call of Cancel.
+func (mr *MockpositionRequestsMockRecorder) Cancel(arg0, arg1 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Cancel", reflect.TypeOf((*MockpositionRequests)(nil).Cancel), arg0, arg1)
 }

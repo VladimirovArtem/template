@@ -11,6 +11,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/google/uuid"
@@ -158,6 +159,28 @@ func expectResourceClose(t *testing.T, f *runtimeFixture) {
 	brokerClosed := f.kafka.EXPECT().Close().After(leftGroup)
 	second := f.push.EXPECT().Close().Return(nil).After(brokerClosed)
 	f.database.EXPECT().Close().After(second)
+}
+
+func TestConsumerFailureStopsService(t *testing.T) {
+	f := newRuntimeFixture(t)
+	expectResourceClose(t, f)
+	consumer := NewMockcommandConsumer(gomock.NewController(t))
+	f.container.commands = consumer
+	failures := make(chan error, 1)
+	stopped := make(chan struct{})
+	consumer.EXPECT().Start(gomock.Any()).Return(func(context.Context) { close(stopped) }, failures)
+	_, done := startRuntime(t, f)
+	cause := errors.New("poll failed")
+	failures <- cause
+	select {
+	case err := <-done:
+		if !errors.Is(err, cause) {
+			t.Fatalf("Run returned %v, want consumer failure", err)
+		}
+	case <-f.ctx.Done():
+		t.Fatal("service stayed up without a consumer")
+	}
+	awaitRuntime(t, f.ctx, stopped)
 }
 
 func TestShutdownWaitsForHTTPCommitAndCancel(t *testing.T) {
@@ -579,4 +602,27 @@ func awaitResult(t *testing.T, ctx context.Context, ch <-chan error) error {
 		t.Fatal(ctx.Err())
 		return nil
 	}
+}
+
+func TestKafkaShutdownDuringRejoin(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		broker := NewMockkafkaClient(gomock.NewController(t))
+		clientCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		ctx, stop := context.WithTimeout(t.Context(), 10*time.Second)
+		defer stop()
+		c := Container{kafka: broker, cancelKafka: cancel, logger: slog.New(slog.DiscardHandler)}
+		broker.EXPECT().LeaveGroupContext(gomock.Any()).DoAndReturn(func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+		broker.EXPECT().Close().Do(func() {
+			if clientCtx.Err() == nil {
+				t.Error("Kafka join still active on close")
+			}
+		})
+		if err := c.closeKafka(ctx); err != nil || ctx.Err() != nil {
+			t.Fatalf("Kafka shutdown exceeded budget: %v", err)
+		}
+	})
 }

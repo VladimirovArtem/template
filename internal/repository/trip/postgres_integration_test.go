@@ -21,6 +21,7 @@ import (
 	"go.opentelemetry.io/otel/metric/noop"
 
 	"github.com/VladimirovArtem/template/internal/infra/telemetry"
+	"github.com/VladimirovArtem/template/internal/repository/outbox"
 )
 
 const (
@@ -34,6 +35,7 @@ const (
 
 var (
 	testPool   *pgxpool.Pool
+	testOutbox *outbox.Repository
 	testEvents *telemetry.Trips
 )
 
@@ -106,6 +108,7 @@ func runIntegrationTests(m *testing.M) (code int) {
 		fmt.Fprintln(os.Stderr, "initialize test trip observer:", err)
 		return 1
 	}
+	testOutbox = outbox.New(testPool, queryTimeout)
 	return m.Run()
 }
 
@@ -123,8 +126,15 @@ func migrate(ctx context.Context, dsn string) (result error) {
 	if err != nil {
 		return err
 	}
-	if _, err := provider.Up(ctx); err != nil {
-		return fmt.Errorf("apply migrations: %w", err)
+	if err := checkOutboxUpgrade(ctx, provider, db); err != nil {
+		return fmt.Errorf("upgrade outbox: %w", err)
+	}
+	if _, err := provider.DownTo(ctx, 6); err != nil {
+		return err
+	}
+	var gone bool
+	if err := db.QueryRowContext(ctx, "SELECT to_regclass('outbox_events') IS NULL AND to_regclass('outbox_events_pending_idx') IS NULL").Scan(&gone); err != nil || !gone {
+		return fmt.Errorf("outbox down: removed=%v error=%v", gone, err)
 	}
 	if _, err := provider.DownTo(ctx, 4); err != nil {
 		return fmt.Errorf("roll back stale index migration: %w", err)
@@ -158,6 +168,40 @@ func migrate(ctx context.Context, dsn string) (result error) {
 	}
 	if _, err := provider.Up(ctx); err != nil {
 		return fmt.Errorf("reapply position migrations: %w", err)
+	}
+	var present bool
+	if err := db.QueryRowContext(ctx, "SELECT to_regclass('outbox_events') IS NOT NULL AND to_regclass('outbox_events_pending_idx') IS NOT NULL").Scan(&present); err != nil || !present {
+		return fmt.Errorf("outbox up: present=%v error=%v", present, err)
+	}
+	return nil
+}
+
+func checkOutboxUpgrade(ctx context.Context, provider *goose.Provider, db *sql.DB) error {
+	if _, err := provider.UpTo(ctx, 7); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO outbox_events
+		(id, aggregate_type, aggregate_id, event_type, payload, last_error, next_attempt_at)
+		SELECT gen_random_uuid(), 'trip', gen_random_uuid(), 'trip.completed', '{}', reason, 'infinity'
+		FROM (VALUES ('connection_error'), ('MESSAGE_TOO_LARGE')) AS failures(reason)`); err != nil {
+		return err
+	}
+	if _, err := provider.UpTo(ctx, 8); err != nil {
+		return err
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO outbox_events
+		(id, aggregate_type, aggregate_id, event_type, payload, last_error, next_attempt_at)
+		VALUES (gen_random_uuid(), 'trip', gen_random_uuid(), 'trip.completed', '{}', 'connection_error', 'infinity')`); err != nil {
+		return err
+	}
+	if _, err := provider.Up(ctx); err != nil {
+		return err
+	}
+	var restored bool
+	if err := db.QueryRowContext(ctx, `SELECT count(DISTINCT sequence_no) = 3 AND
+		bool_and((last_error = 'connection_error') = isfinite(next_attempt_at))
+		FROM outbox_events`).Scan(&restored); err != nil || !restored {
+		return fmt.Errorf("restored transient failures only=%t err=%v", restored, err)
 	}
 	return nil
 }

@@ -14,7 +14,7 @@ generate:
 			--go-grpc_out=internal/generated --go-grpc_opt=paths=source_relative \
 			--go-grpc_opt=Mpush/v1/push.proto=$(PUSH_PROTO_GO_PACKAGE) \
 			-I contracts/proto contracts/proto/trip/v1/trip_service.proto contracts/proto/push/v1/push.proto
-	go generate ./internal/usecase/... ./internal/http/... ./internal/grpc/... ./internal/infra/telemetry/... ./internal/infra/kafka/... ./internal/consumer/... ./internal/worker/... ./internal/container/...
+	go generate ./internal/gateway/... ./internal/usecase/... ./internal/http/... ./internal/grpc/... ./internal/infra/telemetry/... ./internal/infra/kafka/... ./internal/consumer/... ./internal/worker/... ./internal/container/... ./internal/positionstream/...
 
 build:
 	mkdir -p bin

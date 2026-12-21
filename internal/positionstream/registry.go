@@ -18,6 +18,8 @@ var (
 )
 
 type Registry struct {
+	source source
+	wake   chan uuid.UUID
 	mu     sync.Mutex
 	trips  map[uuid.UUID]map[*Subscription]struct{}
 	locks  map[uuid.UUID]*tripLock
@@ -70,36 +72,62 @@ func (r *Registry) releaseTripLock(id uuid.UUID, lock *tripLock) {
 	}
 }
 
-// Subscribe returns nil after the registry has closed.
-func (r *Registry) Subscribe(id uuid.UUID) *Subscription {
+func (r *Registry) Subscribe(ctx context.Context, id uuid.UUID) (*Subscription, error) {
+	var cursor int64
+	if r.source != nil {
+		r.mu.Lock()
+		closed := r.closed
+		r.mu.Unlock()
+		if closed {
+			return nil, ErrClosed
+		}
+		var err error
+		cursor, err = r.source.LatestPositionID(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.closed {
-		return nil
+		return nil, ErrClosed
 	}
-	sub := &Subscription{registry: r, tripID: id, updates: make(chan trip.Position, bufferSize), done: make(chan struct{})}
+	sub := &Subscription{registry: r, tripID: id, cursor: cursor, updates: make(chan trip.Position, bufferSize), done: make(chan struct{})}
 	if r.trips[id] == nil {
 		r.trips[id] = make(map[*Subscription]struct{})
 	}
 	r.trips[id][sub] = struct{}{}
-	return sub
+	return sub, nil
 }
 
 func (r *Registry) Publish(position trip.Position) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.source != nil {
+		r.notifyLocked(position.TripID)
+		return
+	}
 	for sub := range r.trips[position.TripID] {
-		select {
-		case sub.updates <- position:
-		default:
-			r.removeLocked(sub, ErrOverflow)
-		}
+		r.sendLocked(sub, position)
+	}
+}
+
+func (r *Registry) sendLocked(sub *Subscription, point trip.Position) {
+	select {
+	case sub.updates <- point:
+		sub.cursor = point.ID
+	default:
+		r.removeLocked(sub, ErrOverflow)
 	}
 }
 
 func (r *Registry) CloseTrip(id uuid.UUID) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.source != nil {
+		r.notifyLocked(id)
+		return
+	}
 	for sub := range r.trips[id] {
 		r.removeLocked(sub, nil)
 	}
@@ -133,6 +161,7 @@ func (r *Registry) removeLocked(sub *Subscription, err error) {
 type Subscription struct {
 	registry *Registry
 	tripID   uuid.UUID
+	cursor   int64
 	updates  chan trip.Position
 	done     chan struct{}
 	err      error

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"runtime/debug"
+	"strings"
 
 	"github.com/twmb/franz-go/pkg/kgo"
 	"go.opentelemetry.io/otel/attribute"
@@ -14,6 +15,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	"github.com/VladimirovArtem/template/internal/domain/trip"
+	"github.com/VladimirovArtem/template/internal/infra/retry"
 	"github.com/VladimirovArtem/template/internal/logging"
 )
 
@@ -93,7 +95,14 @@ func (c *Consumer) execute(ctx context.Context, data []byte) (result string, err
 	if err != nil {
 		return "", err
 	}
-	duplicate, err := c.creator.Execute(ctx, id, input)
+
+	var duplicate bool
+	err = c.retries.Do(ctx, retry.Command, temporaryDatabaseError, func(ctx context.Context) error {
+		var createErr error
+		duplicate, createErr = c.creator.Execute(ctx, id, input)
+
+		return createErr
+	})
 	if err != nil {
 		return "", err
 	}
@@ -102,6 +111,20 @@ func (c *Consumer) execute(ctx context.Context, data []byte) (result string, err
 	}
 
 	return "ok", nil
+}
+
+func temporaryDatabaseError(err error) bool {
+	var postgres interface{ SQLState() string }
+	if !errors.As(err, &postgres) {
+		return retry.Temporary(err)
+	}
+
+	switch code := postgres.SQLState(); code {
+	case "40001", "40P01", "55P03", "53300", "57P01", "57P02", "57P03":
+		return true
+	default:
+		return strings.HasPrefix(code, "08")
+	}
 }
 
 func (c *Consumer) commit(ctx context.Context, record *kgo.Record) error {

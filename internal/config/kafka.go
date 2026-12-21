@@ -45,6 +45,9 @@ func loadKafka() (Kafka, error) {
 	if cfg.CommandsTopic == cfg.DLQTopic {
 		return cfg, fmt.Errorf("TRIP_COMMANDS_DLQ_TOPIC: must differ from TRIP_COMMANDS_TOPIC")
 	}
+	if cfg.EventsTopic == cfg.CommandsTopic || cfg.EventsTopic == cfg.DLQTopic {
+		return cfg, fmt.Errorf("TRIP_EVENTS_TOPIC: must differ from TRIP_COMMANDS_TOPIC and TRIP_COMMANDS_DLQ_TOPIC")
+	}
 	timeout, err := time.ParseDuration(os.Getenv("BROKER_PUBLISH_TIMEOUT"))
 	if err != nil || timeout <= 0 {
 		return cfg, fmt.Errorf("BROKER_PUBLISH_TIMEOUT: required positive Go duration")

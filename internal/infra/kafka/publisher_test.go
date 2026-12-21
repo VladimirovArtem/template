@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"log/slog"
 	"strings"
 	"testing"
 	"time"
@@ -24,21 +23,18 @@ import (
 
 	"github.com/VladimirovArtem/template/internal/domain/trip"
 	"github.com/VladimirovArtem/template/internal/infra/kafka"
-	"github.com/VladimirovArtem/template/internal/logging"
+	"github.com/VladimirovArtem/template/internal/model"
 )
 
 const (
 	topic           = "trip.events.v1"
 	eventType       = "trip.completed"
-	publishLog      = "trip event publish failed"
 	traceparentKey  = "traceparent"
 	destinationName = "messaging.destination.name"
 )
 
-func newPublisher(t *testing.T, client *MockrecordProducer, timeout time.Duration) (*kafka.Publisher, *bytes.Buffer, *sdkmetric.ManualReader, *tracetest.SpanRecorder) {
+func newPublisher(t *testing.T, client *MockrecordProducer, timeout time.Duration) (*kafka.Publisher, *sdkmetric.ManualReader, *tracetest.SpanRecorder) {
 	t.Helper()
-	logs := &bytes.Buffer{}
-	logger := slog.New(logging.Handler{Handler: slog.NewJSONHandler(logs, nil)})
 	reader := sdkmetric.NewManualReader()
 	meters := sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader))
 	recorder := tracetest.NewSpanRecorder()
@@ -48,12 +44,12 @@ func newPublisher(t *testing.T, client *MockrecordProducer, timeout time.Duratio
 			t.Error(err)
 		}
 	})
-	publisher, err := kafka.NewPublisher(client, topic, timeout, logger, traces, meters)
+	publisher, err := kafka.NewPublisher(client, topic, timeout, traces, meters)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	return publisher, logs, reader, recorder
+	return publisher, reader, recorder
 }
 
 func completedTrip() trip.Trip {
@@ -76,7 +72,7 @@ func TestPublishCompleted(t *testing.T) {
 	} {
 		t.Run(tt.result, func(t *testing.T) {
 			client := NewMockrecordProducer(gomock.NewController(t))
-			publisher, logs, reader, spans := newPublisher(t, client, time.Second)
+			publisher, reader, spans := newPublisher(t, client, time.Second)
 			ctx := propagation.TraceContext{}.Extract(t.Context(), propagation.MapCarrier{
 				traceparentKey: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
 				"tracestate":   "vendor=lab",
@@ -90,21 +86,19 @@ func TestPublishCompleted(t *testing.T) {
 					resolve(record, tt.err)
 				})
 			before := time.Now()
-			publisher.PublishCompleted(ctx, completed)
+			event, err := model.NewTripCompleted(completed, before)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = publisher.Publish(ctx, event); !errors.Is(err, tt.err) {
+				t.Fatalf("publish error = %v", err)
+			}
 			wireCtx := checkCompletedRecord(t, sent, completed, before)
 			ended := spans.Ended()
 			if len(ended) != 1 {
 				t.Fatalf("finished spans = %d, want 1", len(ended))
 			}
 			checkPublishSpan(t, ended[0], trace.SpanContextFromContext(ctx), wireCtx, tt.err != nil)
-			if tt.err != nil {
-				if text := logs.String(); strings.Count(text, publishLog) != 1 || !strings.Contains(text, "\"level\":\"ERROR\"") ||
-					!strings.Contains(text, wireCtx.TraceID().String()) {
-					t.Fatalf("publish log = %s", text)
-				}
-			} else if logs.Len() != 0 {
-				t.Fatalf("unexpected success log: %s", logs)
-			}
 			checkPublishMetrics(t, reader, tt.result)
 		})
 	}
@@ -168,7 +162,7 @@ func checkPublishSpan(t *testing.T, span sdktrace.ReadOnlySpan, parent, wire tra
 
 func TestPublishWaitsForAckWithinDeadline(t *testing.T) {
 	client := NewMockrecordProducer(gomock.NewController(t))
-	publisher, logs, reader, _ := newPublisher(t, client, 25*time.Millisecond)
+	publisher, reader, _ := newPublisher(t, client, 25*time.Millisecond)
 
 	var (
 		wireCtx    context.Context
@@ -178,9 +172,12 @@ func TestPublishWaitsForAckWithinDeadline(t *testing.T) {
 		Do(func(ctx context.Context, _ *kgo.Record, resolve func(*kgo.Record, error)) {
 			wireCtx, completion = ctx, resolve
 		})
-	publisher.PublishCompleted(t.Context(), completedTrip())
-	if !errors.Is(wireCtx.Err(), context.DeadlineExceeded) || !strings.Contains(logs.String(), "deadline_exceeded") {
-		t.Fatalf("unacknowledged publication returned early: %s", logs)
+	event, err := model.NewTripCompleted(completedTrip(), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = publisher.Publish(t.Context(), event); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(wireCtx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("unacknowledged publication: %v", err)
 	}
 	checkPublishMetrics(t, reader, "error")
 	lateAck := make(chan struct{})

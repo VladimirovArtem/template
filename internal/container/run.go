@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"net/http"
+	"time"
 
 	"google.golang.org/grpc"
 
 	"github.com/VladimirovArtem/template/internal/infra/kafka"
+	"github.com/VladimirovArtem/template/internal/logging"
 )
 
 func (c *Container) Run(ctx context.Context) (result error) {
@@ -40,8 +43,15 @@ func (c *Container) Run(ctx context.Context) (result error) {
 			return fmt.Errorf("start position worker: %w", err)
 		}
 	}
+	if c.outbox != nil {
+		c.stopOutbox = c.outbox.Start(ctx)
+	}
+	if c.subscriptions != nil {
+		c.stopSubscriptions = c.subscriptions.Start(ctx, c.logger)
+	}
+	var commandFailure <-chan error
 	if c.commands != nil {
-		c.stopCommands = c.commands.Start(ctx)
+		c.stopCommands, commandFailure = c.commands.Start(ctx)
 	}
 	serveErr := make(chan error, 2)
 	go func() {
@@ -69,6 +79,8 @@ func (c *Container) Run(ctx context.Context) (result error) {
 		return nil
 	case err := <-serveErr:
 		return err
+	case err := <-commandFailure:
+		return fmt.Errorf("trip commands consumer stopped: %w", err)
 	}
 }
 
@@ -123,6 +135,9 @@ func (c *Container) stop(ctx context.Context) error {
 	if c.subscriptions != nil {
 		c.subscriptions.Close()
 	}
+	if c.stopSubscriptions != nil {
+		c.stopSubscriptions()
+	}
 	var commandsStopped chan struct{}
 	if c.stopCommands != nil {
 		commandsStopped = make(chan struct{})
@@ -156,14 +171,14 @@ func (c *Container) stop(ctx context.Context) error {
 	if commandsStopped != nil {
 		<-commandsStopped
 	}
+	if c.stopOutbox != nil {
+		c.stopOutbox()
+	}
 	if c.telemetry != nil {
 		err = errors.Join(err, c.telemetry.Shutdown(ctx))
 	}
 	if c.kafka != nil {
-		if leaveErr := kafka.LeaveGroup(ctx, c.kafka.LeaveGroupContext); leaveErr != nil {
-			err = errors.Join(err, fmt.Errorf("leave Kafka group: %w", leaveErr))
-		}
-		c.kafka.Close()
+		err = errors.Join(err, c.closeKafka(ctx))
 	}
 	if c.push != nil {
 		if closeErr := c.push.Close(); closeErr != nil {
@@ -174,4 +189,26 @@ func (c *Container) stop(ctx context.Context) error {
 		c.pool.Close()
 	}
 	return err
+}
+
+func (c *Container) closeKafka(ctx context.Context) error {
+	leaveCtx := ctx
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		leaveCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/2)
+		defer cancel()
+	}
+	err := kafka.LeaveGroup(leaveCtx, c.kafka.LeaveGroupContext)
+	if c.cancelKafka != nil {
+		c.cancelKafka()
+	}
+	c.kafka.Close()
+	if err == nil {
+		return nil
+	}
+	if ctx.Err() == nil && kafka.Temporary(err) {
+		c.logger.LogAttrs(ctx, slog.LevelWarn, "Kafka group leave not confirmed", logging.ErrorAttrs(err)...)
+		return nil
+	}
+	return fmt.Errorf("leave Kafka group: %w", err)
 }

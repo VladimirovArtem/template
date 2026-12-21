@@ -33,14 +33,14 @@ func (h *Handler) Handle(req *tripv1.WatchTripPositionsRequest, stream tripv1.Tr
 	if id == uuid.Nil {
 		return &trip.ValidationError{Field: "trip_id", Reason: "must be a non-zero UUID"}
 	}
-	sub := h.subscriptions.Subscribe(id)
-	if sub == nil {
-		return positionstream.ErrClosed
+	ctx := stream.Context()
+	sub, err := h.subscriptions.Subscribe(ctx, id)
+	if err != nil {
+		return err
 	}
 	defer sub.Close()
 
 	// A concurrent finish can close the subscription while the trip is read.
-	ctx := stream.Context()
 	found, err := h.usecase.Execute(ctx, id)
 	if err != nil {
 		return err

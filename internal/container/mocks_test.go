@@ -16,6 +16,45 @@ import (
 	gomock "go.uber.org/mock/gomock"
 )
 
+// MockcommandConsumer is a mock of commandConsumer interface.
+type MockcommandConsumer struct {
+	ctrl     *gomock.Controller
+	recorder *MockcommandConsumerMockRecorder
+	isgomock struct{}
+}
+
+// MockcommandConsumerMockRecorder is the mock recorder for MockcommandConsumer.
+type MockcommandConsumerMockRecorder struct {
+	mock *MockcommandConsumer
+}
+
+// NewMockcommandConsumer creates a new mock instance.
+func NewMockcommandConsumer(ctrl *gomock.Controller) *MockcommandConsumer {
+	mock := &MockcommandConsumer{ctrl: ctrl}
+	mock.recorder = &MockcommandConsumerMockRecorder{mock}
+	return mock
+}
+
+// EXPECT returns an object that allows the caller to indicate expected use.
+func (m *MockcommandConsumer) EXPECT() *MockcommandConsumerMockRecorder {
+	return m.recorder
+}
+
+// Start mocks base method.
+func (m *MockcommandConsumer) Start(arg0 context.Context) (func(context.Context), <-chan error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "Start", arg0)
+	ret0, _ := ret[0].(func(context.Context))
+	ret1, _ := ret[1].(<-chan error)
+	return ret0, ret1
+}
+
+// Start indicates an expected call of Start.
+func (mr *MockcommandConsumerMockRecorder) Start(arg0 any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Start", reflect.TypeOf((*MockcommandConsumer)(nil).Start), arg0)
+}
+
 // MockpositionWorker is a mock of positionWorker interface.
 type MockpositionWorker struct {
 	ctrl     *gomock.Controller

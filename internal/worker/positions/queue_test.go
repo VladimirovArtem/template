@@ -143,7 +143,7 @@ func TestQueueCancelAndInFlight(t *testing.T) {
 	if !ok || active.ID != testTrip(1, at).ID || len(q.inFlight) != 1 || q.oldest.Len() != 2 {
 		t.Fatalf("waiting/in-flight transition: %+v", active)
 	}
-	if !q.cancel(active.ID) || q.cancel(active.ID) || !errors.Is(context.Cause(active.ctx), errPositionSaved) {
+	if !q.cancel(active.ID) || q.cancel(active.ID) || !errors.Is(context.Cause(active.ctx), model.ErrPositionRequestObsolete) {
 		t.Fatal("cancel did not signal the active request exactly once")
 	}
 	if queuePut(q, active.StaleTrip).Status != Duplicate {

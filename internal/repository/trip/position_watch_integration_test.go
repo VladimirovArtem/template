@@ -30,11 +30,72 @@ import (
 	grpcfinish "github.com/VladimirovArtem/template/internal/grpc/trip/finish"
 	"github.com/VladimirovArtem/template/internal/grpc/trip/watchpositions"
 	"github.com/VladimirovArtem/template/internal/infra/postgres/transaction"
+	"github.com/VladimirovArtem/template/internal/model"
 	"github.com/VladimirovArtem/template/internal/positionstream"
 	positioncreate "github.com/VladimirovArtem/template/internal/usecase/position/create"
 	"github.com/VladimirovArtem/template/internal/usecase/trip/finish"
 	"github.com/VladimirovArtem/template/internal/usecase/trip/get"
 )
+
+func TestWatchPositionsAcrossReplicas(t *testing.T) {
+	ctx := testContext(t)
+	repo, tx, created := positionFixture(t)
+	local, remote := positionstream.NewShared(repo), positionstream.NewShared(repo)
+	defer local.Close()
+	defer remote.Close()
+	effects := noopPositionEffects{}
+	write := func(registry *positionstream.Registry, at time.Time) int64 {
+		t.Helper()
+		point, err := positioncreate.New(repo, tx, time.Now, effects, effects, registry).Execute(ctx,
+			model.CreatePositionInput{TripID: created.ID, RecordedAt: at})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return point.ID
+	}
+	client := startTripWatchClient(t, &tripgrpc.Service{Watch: watchpositions.New(get.New(repo), local)})
+	watch := func() tripv1.TripService_WatchTripPositionsClient {
+		t.Helper()
+		stream, err := client.WatchTripPositions(ctx, &tripv1.WatchTripPositionsRequest{TripId: created.ID.String()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stream.Header(); err != nil {
+			t.Fatal(err)
+		}
+		return stream
+	}
+	now := time.Now()
+	write(remote, now.Add(-time.Hour))
+	first := watch()
+	a := write(remote, now)
+	second := watch()
+	b := write(local, now.Add(-time.Minute))
+	c := write(remote, now.Add(-time.Second))
+	// Force one read to see multiple commits and different subscriber cursors.
+	stop := local.Start(ctx, slog.New(slog.DiscardHandler))
+	defer stop()
+	check := func(stream tripv1.TripService_WatchTripPositionsClient, ids ...int64) {
+		t.Helper()
+		for _, id := range ids {
+			if point, err := stream.Recv(); err != nil || point.GetId() != id {
+				t.Fatalf("received %v, %v, want position %d", point, err, id)
+			}
+		}
+	}
+	check(first, a, b, c)
+	check(second, b, c)
+	last := write(remote, now)
+	if _, err := finish.New(repo, tx, time.Now, testEvents, testOutbox, remote, nil).Execute(ctx, created.ID); err != nil {
+		t.Fatal(err)
+	}
+	for _, stream := range []tripv1.TripService_WatchTripPositionsClient{first, second} {
+		check(stream, last)
+		if _, err := stream.Recv(); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected EOF after remote completion, got %v", err)
+		}
+	}
+}
 
 func TestWatchPositionsConcurrentFinish(t *testing.T) {
 	for _, name := range []string{"add first", "finish first"} {
@@ -49,7 +110,7 @@ func TestWatchPositionsConcurrentFinish(t *testing.T) {
 			defer resume()
 			effects := noopPositionEffects{}
 			saver := positioncreate.New(repo, ordering, time.Now, effects, effects, ordering)
-			finisher := finish.New(repo, ordering, time.Now, testEvents, nil, ordering)
+			finisher := finish.New(repo, ordering, time.Now, testEvents, testOutbox, ordering, nil)
 			client := startTripWatchClient(t, &tripgrpc.Service{
 				Add: addposition.New(saver), Finish: grpcfinish.New(finisher),
 				Watch: watchpositions.New(get.New(repo), ordering.Registry),

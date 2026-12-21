@@ -25,9 +25,11 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	tracenoop "go.opentelemetry.io/otel/trace/noop"
 
+	"github.com/VladimirovArtem/template/internal/config"
 	"github.com/VladimirovArtem/template/internal/consumer/tripcommands"
 	"github.com/VladimirovArtem/template/internal/infra/kafka"
 	"github.com/VladimirovArtem/template/internal/infra/postgres/transaction"
+	"github.com/VladimirovArtem/template/internal/infra/retry"
 	"github.com/VladimirovArtem/template/internal/model"
 	repository "github.com/VladimirovArtem/template/internal/repository/trip"
 	"github.com/VladimirovArtem/template/internal/usecase/trip/create"
@@ -143,16 +145,20 @@ func checkKafkaCommands(t *testing.T, ctx context.Context, producer *kgo.Client,
 	repo := repository.New(testPool, queryTimeout)
 	tx := transaction.New(testPool, queryTimeout, logger)
 	commands := create.NewCommands(create.New(repo, tx, uuid.New, time.Now, testEvents), repo)
-	client, err := kafka.NewClient(brokers, group, topic, dlq)
+	client, err := kafka.NewClient(context.WithoutCancel(ctx), brokers, group, topic, dlq)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(client.Close)
-	consumer, err := tripcommands.New(client, commands, dlq, queryTimeout, logger, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider())
+	policy, err := retry.New(config.Retry{MaxAttempts: 1}, logger, metricnoop.NewMeterProvider())
 	if err != nil {
 		t.Fatal(err)
 	}
-	stop := consumer.Start(ctx)
+	consumer, err := tripcommands.New(client, commands, dlq, queryTimeout, logger, tracenoop.NewTracerProvider(), metricnoop.NewMeterProvider(), policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, _ := consumer.Start(ctx)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		defer cancel()

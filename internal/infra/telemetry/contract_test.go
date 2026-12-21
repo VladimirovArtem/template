@@ -17,6 +17,7 @@ type tripRepository interface {
 	Get(context.Context, uuid.UUID) (trip.Trip, error)
 	Finish(context.Context, trip.Trip) (trip.Trip, error)
 	AddHistory(context.Context, model.TripHistory) error
+	InsertEvent(context.Context, model.OutboxEvent) error
 }
 
 type txManager interface {

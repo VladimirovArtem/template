@@ -68,6 +68,9 @@ func newInput(t *testing.T) model.CreateTripInput {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), cleanupTimeout)
 		defer cancel()
+		if _, err := testPool.Exec(ctx, "DELETE FROM outbox_events WHERE aggregate_id IN (SELECT id FROM trips WHERE driver_id=$1)", input.DriverID); err != nil {
+			t.Errorf("delete test events: %v", err)
+		}
 		if _, err := testPool.Exec(ctx, "DELETE FROM trips WHERE driver_id = $1", input.DriverID); err != nil {
 			t.Errorf("delete test trips with cascading history and positions: %v", err)
 		}

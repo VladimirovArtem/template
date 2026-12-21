@@ -15,6 +15,9 @@ import (
 const maxDatabaseConns = 64
 
 type Config struct {
+	Retry             Retry
+	PushLimits        PushLimits
+	Outbox            Outbox
 	HTTPAddr          string
 	GRPCAddr          string
 	LogLevel          slog.Level
@@ -123,10 +126,8 @@ func Load() (Config, error) {
 	if err != nil {
 		return cfg, err
 	}
-	publishBudget := cfg.WriteTimeout - cfg.QueryTimeout
-	if cfg.Kafka.PublishTimeout >= publishBudget {
-		return cfg, fmt.Errorf("BROKER_PUBLISH_TIMEOUT: must be less than HTTP_WRITE_TIMEOUT - DATABASE_QUERY_TIMEOUT (%s), got %s",
-			publishBudget, cfg.Kafka.PublishTimeout)
+	if err := cfg.loadResilience(); err != nil {
+		return cfg, err
 	}
 	return cfg, nil
 }
